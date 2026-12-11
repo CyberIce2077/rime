@@ -6,7 +6,7 @@ import { emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { styleText } from 'node:util'
 import type { SessionRow } from './store.ts'
-import { orange, orangeDim, wrap } from './ui.ts'
+import { feed, orange, orangeDim, telemetry, wrap } from './ui.ts'
 
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
 export type PickerOptions = {
@@ -103,7 +103,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       const view = body.slice(Math.max(0, end - space), end)
       while (view.length < space) view.unshift('')
       const meta = [ago(r.updated, Date.now(), true), `${r.turns * 2} messages`, r.branch].filter(Boolean).join(' · ')
-      screen.splice(0, 2, ...view, orangeDim('─'.repeat(w)), `  ${fit(meta, w - 2)}`, `  ${gray('↑/↓ to scroll · Enter to resume · Esc to go back')}`)
+      screen.splice(0, 2, ...view, orangeDim('─'.repeat(w)), `  ${gray(fit(meta, w - 2))}`, `  ${gray('Enter to resume · Esc to go back')}`)
     } else {
       const bw = w - 3 // box from column 3 to the spare column
       const overflow = (n: number, cap: number) => (n > cap ? gray(` (${sel + 1} of ${n})`) : '')
@@ -118,17 +118,20 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       ]
       const hint = words(footer.filter(Boolean).join(' · '), w - 2).map(l => `  ${gray(italic(l))}`)
       const cap = Math.max(1, Math.floor((h - 10 - hint.length + 1) / 3)) // 3 rows per session
-      screen.push(`  ${bold('Resume session')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
+      screen.push(`  ${bold('RESUME SESSION')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
       const searching = mode === 'list' && focus === 'search'
       screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? accent : orangeDim, bw))
       if (searching) cursor = [5, 7 + Math.min(query.length, bw - 6)]
 
       if (mode === 'rename') {
         const r = list[sel]
-        screen.push('', '  New session name', ...box(name ? fit(name, bw - 4) : gray(fit(r.title.split('\n')[0], bw - 4)), accent, bw), '', `  ${gray(italic('Enter to save · Esc to cancel'))}`)
+        screen.push('', `  ${bold('NEW SESSION NAME')}`, ...box(name ? fit(name, bw - 4) : gray(fit(r.title.split('\n')[0], bw - 4)), accent, bw), '', `  ${gray(italic('Enter to save · Esc to cancel'))}`)
         cursor = [10, 5 + Math.min(name.length, bw - 4)]
       } else {
-        screen.push(`    ${gray([!all && basename(o.project), branchOnly && o.branch].filter(Boolean).join(' · '))}`, '')
+        // What the list shows, as KEY:VALUE: the project (unless all projects) and the branch filter.
+        const filter: [string, string][] = [['PROJECT', all ? 'ALL' : basename(o.project)]]
+        if (branchOnly && o.branch) filter.push(['BRANCH', o.branch])
+        screen.push(`    ${telemetry(filter)}`, '')
         top = Math.min(Math.max(top, sel - cap + 1), sel)
         // column widths from the whole list, so they don't shift while scrolling
         const metas = columns(list.map(r => [ago(r.updated), r.branch ?? '', size(r.bytes), all ? r.project : '']), 2)
@@ -153,7 +156,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
 
   return new Promise(resolve => {
     const keys = new PassThrough()
-    const onData = (b: Buffer) => keys.write(b)
+    const onData = (b: Buffer) => feed(keys, b.toString('utf8'))
     const finish = (r?: SessionRow) => {
       process.stdin.off('data', onData)
       out.off('resize', render)

@@ -4,11 +4,11 @@ A coding CLI that never runs out of context.
 
 The harness owns memory; the model is stateless. Every call is assembled fresh from a small system prompt, a state file (goal, plan, decisions, done/todo), the last few turns, and later, snippets retrieved from the full history. Tool output is capped before the model sees it. The full history stays on disk and is never sent back whole.
 
-## 0.0.9: prototype
+## 0.0.10: prototype
 
 A demo backend with canned replies; no model is called. It shows the context assembly working: what each call sends stays small while the full history grows.
 
-Full screen like Claude Code: the conversation on top, the input pinned to the bottom, the mouse wheel scrolls the conversation. `/` opens the command menu above the input (↑/↓ to pick, Tab to complete, Enter to run, Esc to clear). The only command is `/exit`. Exiting brings the terminal back exactly as it was.
+Full screen like Claude Code: the conversation on top, the input pinned to the bottom, the mouse wheel scrolls the conversation. `/` opens the command menu above the input (↑/↓ to pick, Tab to complete, Enter to run, Esc to clear). The only command is `/exit`. Drag to select text (double-click for a word, triple-click for a line, drag past the top or bottom to scroll); letting go copies it to the clipboard. Exiting brings the terminal back exactly as it was.
 
 Orange on black. The line under the input starts with Rime's state (`待機` standby, `審議中` while responding); right-aligned above the input, the context meter shows what the next call sends against the full history.
 
@@ -20,7 +20,7 @@ Search is hybrid: keywords (SQLite FTS5, good at exact tokens like error codes a
 npm install
 npm link              # puts `rime` on your PATH
 rime                  # new session
-rime --resume [id]    # resume a session; no id opens a picker like Claude Code's
+rime --resume [id]    # resume a session (the short id from the header works); no id opens a picker like Claude Code's
 ```
 
 Needs Node 24+ (runs TypeScript directly). Try `run the tests`, `read the config`, `remember we use SQLite` (project memory), `todo add search` (task state), `recall where do we keep the data?` (search every session); the line under each reply shows what the next call would send vs the full history.

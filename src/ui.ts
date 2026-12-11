@@ -1,6 +1,7 @@
 // Full-screen terminal UI like Claude Code's: the alternate screen (so exiting restores the terminal
 // exactly as it was), the conversation on top, the input pinned to the bottom, the mouse wheel scrolling
-// the conversation, and "/" opening a command menu above the input.
+// the conversation, mouse selection that copies on release, and "/" opening a command menu above the input.
+import { execFileSync } from 'node:child_process'
 import { createInterface, emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { stripVTControlCharacters, styleText } from 'node:util'
@@ -14,9 +15,16 @@ const colors = process.stdout.hasColors?.(256) ?? false
 const fg = (n: number) => (s: string) => (colors ? `\x1b[38;5;${n}m${s}\x1b[39m` : s)
 export const orange = fg(208)
 export const orangeDim = fg(94)
+// State colours as text, the same as the fills: blue = working, green = ready, red = error.
+export const blue = fg(74)
+export const green = fg(78)
+export const red = fg(196)
 // A filled badge: bold text (black unless given) on a colour, like the panels' state fills.
 const fill = (n: number, text = '30') => (s: string) => (colors ? `\x1b[48;5;${n};${text};1m${s}\x1b[22;39;49m` : s)
 export const onBlue = fill(74)
+
+// KEY:VALUE readouts like the panels' CODE:263 / FILE:MAGI_SYS: orange keys, dim values, two spaces apart.
+export const telemetry = (pairs: [string, string | number][]) => pairs.map(([key, value]) => orange(`${key}:`) + styleText('dim', `${value}`)).join('  ')
 export const onRed = fill(160) // EVA-02 red: the logo
 export const eye = fill(160, '38;5;78') // green on red: EVA-02's eyes in the logo
 
@@ -26,7 +34,9 @@ export const bar = (fraction: number, n = 8) => {
   return orange('▰'.repeat(on)) + orangeDim('▱'.repeat(n - on))
 }
 
-const MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g // SGR mouse report; button 64 = wheel up, 65 = wheel down
+// SGR mouse report: button;column;row, M = press or drag, m = release. Button 0 = left, +32 = dragging,
+// 64/65 = wheel up/down; Shift/Alt/Ctrl add 4/8/16.
+const MOUSE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 const WHEEL = 1 // rows per wheel event; terminals already send one event per line scrolled
 
 // Commands matching what's typed, while the input is a single "/word".
@@ -72,23 +82,121 @@ export function wrap(line: string, w: number): string[] {
   return rows
 }
 
+// A selection point: row in the rendered rows (conversation, then the rows below it), 0-based cell column.
+export type Point = { row: number; col: number }
+const ordered = (a: Point, b: Point) => (a.row < b.row || (a.row === b.row && a.col <= b.col) ? [a, b] : [b, a])
+
+// Cells [from, to) of a styled row in reverse video, the way terminals show a selection.
+export function highlight(row: string, from: number, to: number) {
+  let text = ''
+  let cell = 0
+  let on = false
+  for (let i = 0; i < row.length; ) {
+    ANSI.lastIndex = i
+    const m = ANSI.exec(row)
+    if (m) {
+      text += m[0]
+      i += m[0].length
+      continue
+    }
+    const ch = String.fromCodePoint(row.codePointAt(i)!)
+    if (!on && cell >= from && cell < to) (text += '\x1b[7m'), (on = true)
+    if (on && cell >= to) (text += '\x1b[27m'), (on = false)
+    text += ch
+    i += ch.length
+    cell += width1(ch)
+  }
+  return on ? text + '\x1b[27m' : text
+}
+
+// The text between two points, like a terminal copies it: rows that are wraps of one line join without a
+// newline (cont[i]: row i continues row i - 1), trailing spaces dropped.
+export function selectedText(rows: string[], cont: boolean[], a: Point, b: Point) {
+  ;[a, b] = ordered(a, b)
+  let text = ''
+  for (let i = a.row; i <= b.row; i++) {
+    const from = i === a.row ? a.col : 0
+    const to = i === b.row ? b.col + 1 : Infinity
+    if (i > a.row && !cont[i]) text += '\n'
+    let cell = 0
+    for (const ch of stripVTControlCharacters(rows[i] ?? '')) {
+      if (cell >= from && cell < to) text += ch
+      cell += width1(ch)
+    }
+  }
+  return text.split('\n').map(l => l.trimEnd()).join('\n')
+}
+
+// The rows of the line that row is part of (a line wrapped over several rows is one line).
+function lineRows(cont: boolean[], row: number) {
+  let s = row
+  let e = row
+  while (s > 0 && cont[s]) s--
+  while (cont[e + 1]) e++
+  return [s, e]
+}
+
+// Triple-click: the whole line, every row it wraps over.
+export const lineAt = (cont: boolean[], row: number) => {
+  const [s, e] = lineRows(cont, row)
+  return { a: { row: s, col: 0 }, b: { row: e, col: Infinity } }
+}
+
+// Double-click: the word under p, also across a wrap. Words are letters, digits and _ - . / ~ (paths and
+// file names stay whole); any other character is selected on its own.
+const WORD = /[\p{L}\p{N}_\-./~]/u
+export function wordAt(rows: string[], cont: boolean[], p: Point) {
+  const [s, e] = lineRows(cont, p.row)
+  const chars: { ch: string; row: number; at: number }[] = []
+  for (let r = s; r <= e; r++) {
+    let cell = 0
+    for (const ch of stripVTControlCharacters(rows[r] ?? '')) chars.push({ ch, row: r, at: cell }), (cell += width1(ch))
+  }
+  const i = chars.findIndex(c => c.row === p.row && p.col >= c.at && p.col < c.at + width1(c.ch))
+  if (i < 0) return
+  let a = i
+  let b = i
+  if (WORD.test(chars[i].ch)) {
+    while (a > 0 && WORD.test(chars[a - 1].ch)) a--
+    while (b < chars.length - 1 && WORD.test(chars[b + 1].ch)) b++
+  }
+  return { a: { row: chars[a].row, col: chars[a].at }, b: { row: chars[b].row, col: chars[b].at + width1(chars[b].ch) - 1 } }
+}
+
+// To the system clipboard: pbcopy on macOS, else OSC 52 (the terminal sets it; also works over SSH).
+function copy(text: string) {
+  if (process.platform === 'darwin')
+    try {
+      return void execFileSync('pbcopy', { input: text, stdio: ['pipe', 'ignore', 'ignore'] })
+    } catch {}
+  process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`)
+}
+
+// Typed input to the keypress parser. A lone Esc byte is the Esc key (terminals send sequences like the
+// arrows in one read), so it's emitted now: readline would wait 500 ms for a sequence that never comes.
+export const feed = (keys: PassThrough, s: string) =>
+  s === '\x1b' ? void keys.emit('keypress', s, { name: 'escape', sequence: s }) : void keys.write(s)
+
 // How a sent message shows in the conversation.
-export const echo = (line: string) => `${styleText('dim', '›')} ${line}\n\n`
+export const echo = (line: string) => `${orange('❯')} ${line}\n\n` // the same prompt as the input
 
 // `farewell` is printed in the restored terminal on exit (e.g. how to resume the session).
 export function startUI(commands: Command[], onSubmit: (line: string) => Promise<void>, farewell: () => string) {
   const out = process.stdout
   const tty = process.stdin.isTTY && out.isTTY
   if (!tty) {
-    // Piped input: plain line loop, no screen (used for scripted runs).
+    // Piped input: plain line loop, no screen (used for scripted runs). The header is printed once.
+    let printed = false
+    const printOnce = (text: string) => void (printed || ((printed = true), out.write(text)))
     process.on('exit', () => out.write(farewell()))
     ;(async () => {
       for await (const line of createInterface({ input: process.stdin })) if (line.trim()) await onSubmit(line.trim())
       process.exit(0) // input ended: exit now, not when the embedder child goes idle
     })()
-    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, close: () => process.exit(0) }
+    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0) }
   }
 
+  let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
   const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
   let pending = '' // streamed output without its newline yet
   let input = ''
@@ -96,9 +204,21 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   let selected = 0
   let scroll = 0 // rows scrolled up from the bottom
   let busy = false
-  let status = '' // what runs in the background (the search model), after the hint
+  let status = '' // what runs in the background (the search model), after the hint; coloured by the caller
   let statusTimer: NodeJS.Timeout | undefined
   let corner = '' // right-aligned above the input, where Claude Code shows the effort (the context meter)
+  let notice = '' // shown in the corner's place for a few seconds, e.g. "copied 12 chars to clipboard"
+  let noticeTimer: NodeJS.Timeout | undefined
+  let sel: { a: Point; b: Point } | undefined // mouse selection, in rendered rows (stays on the text when it scrolls)
+  let dragging = false
+  let clicks = 0 // 1, 2 (word) or 3 (line): presses on the same cell less than 400 ms apart
+  let lastClick = { t: 0, x: 0, y: 0 }
+  let mouseAt = { x: 0, y: 0 } // last drag position, for scrolling while the mouse rests past an edge
+  let edgeTimer: NodeJS.Timeout | undefined
+  // From the last render, for the mouse: every row (conversation, then the live rows), which rows are wraps,
+  // and which row each screen row shows (-1: blank space between the conversation and the input).
+  // last: last conversation row on screen; space: screen rows the conversation has
+  let rendered = { rows: [] as string[], cont: [] as boolean[], at: [] as number[], last: -1, space: 0 }
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
@@ -117,25 +237,37 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       return i === selected ? orange(name + desc) : name + styleText('dim', desc)
     })
     const rule = orangeDim('─'.repeat(w))
-    if (corner) live.push(' '.repeat(Math.max(0, w - cells(corner))) + corner)
+    const right = notice ? green(notice) : corner
+    if (right) live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
     const state = busy ? `${onBlue(' 審議中 ')} ${styleText('dim', 'responding…')}` : `${orangeDim(' 待機 ')} ${styleText('dim', 'standby · / for commands')}`
-    live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, ` ${state}${status ? styleText('dim', ` · ${status}`) : ''}`)
+    live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, ` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`)
 
-    const body = [...lines, ...(pending ? [pending] : [])].flatMap(l => wrap(l, w))
+    const body: string[] = []
+    const cont: boolean[] = []
+    for (const l of [...header, ...lines, ...(pending ? [pending] : [])]) for (const [i, r] of wrap(l, w).entries()) body.push(r), cont.push(i > 0)
     const space = Math.max(0, h - live.length)
     scroll = Math.min(scroll, Math.max(0, body.length - space))
     const end = body.length - scroll
-    const view = body.slice(Math.max(0, end - space), end)
+    const first = Math.max(0, end - space)
+    const view = body.slice(first, end)
     while (view.length < space) view.push('')
+    const at = [...view, ...live].map((_, s) => (s >= space ? body.length + s - space : first + s < end ? first + s : -1))
+    rendered = { rows: [...body, ...live], cont: [...cont, ...live.map(() => false)], at, last: end > first ? end - 1 : -1, space }
 
     // Cursor (1-based) at the end of the input before it, wrapped the same way as the input itself.
     const before = wrap(`❯ ${input.slice(0, cursor)}`, w)
     let row = space + inputTop + before.length
     let col = cells(before.at(-1)!) + 1
     if (col > w) (row++, (col = 1))
-    const screen = [...view, ...live].slice(0, h).map(r => r + '\x1b[0m\x1b[K').join('\r\n')
+    const [a, b] = sel ? ordered(sel.a, sel.b) : []
+    const mark = (r: string, s: number) => {
+      const i = at[s]
+      if (!a || !b || i < a.row || i > b.row) return r
+      return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
+    }
+    const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
     out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H\x1b[?25h`)
   }
 
@@ -166,11 +298,73 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     }
   }
 
-  // Alternate screen + mouse reporting (SGR), like Claude Code. On exit the terminal comes back exactly
-  // as it was before Rime started, and the farewell is printed there.
-  // Text selection needs the terminal's override while Rime runs (Terminal: ⌘R; iTerm2: hold ⌥).
-  out.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h')
-  process.on('exit', () => out.write(`\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
+  // Alternate screen + mouse reporting with drags (SGR), like Claude Code. On exit the terminal comes back
+  // exactly as it was before Rime started, and the farewell is printed there.
+  // Rime draws and copies the selection itself (the terminal's own needs ⌘R in Terminal, ⌥ in iTerm2).
+  out.write('\x1b[?1049h\x1b[?1002h\x1b[?1006h')
+  process.on('exit', () => out.write(`\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
+
+  function notify(text: string) {
+    notice = text
+    clearTimeout(noticeTimer)
+    noticeTimer = setTimeout(() => ((notice = ''), render()), 2000) // 2 s, like every short confirmation
+    render()
+  }
+
+  // The row and cell under the mouse (1-based column x, row y). Blank space above the input counts as the
+  // end of the conversation's last row.
+  function point(x: number, y: number): Point | undefined {
+    const i = rendered.at[y - 1]
+    if (i === undefined) return
+    if (i >= 0) return { row: i, col: x - 1 }
+    return rendered.last >= 0 ? { row: rendered.last, col: Infinity } : undefined
+  }
+
+  // While a drag rests on the top row, or below the conversation when it's scrolled up, scroll a row
+  // every 50 ms and move the selection's end with it (the terminal sends no events while the mouse rests).
+  function edgeScroll() {
+    const step = () => (mouseAt.y <= 1 ? 1 : scroll > 0 && mouseAt.y > rendered.space ? -1 : 0)
+    if (!step()) return void ((edgeTimer = clearInterval(edgeTimer) as undefined))
+    edgeTimer ??= setInterval(() => {
+      const before = scroll
+      scroll = Math.max(0, scroll + step())
+      render() // clamps the scroll at the top
+      if (scroll === before || !sel) return void ((edgeTimer = clearInterval(edgeTimer) as undefined))
+      const top = mouseAt.y <= 1
+      sel.b = { row: top ? rendered.at[0] : rendered.last, col: top ? mouseAt.x - 1 : Infinity }
+      render()
+    }, 50)
+  }
+
+  // Like Claude Code: drag to select, double-click a word, triple-click a line; release copies. A click
+  // without a drag clears the selection.
+  function mouse(button: number, x: number, y: number, release: boolean) {
+    const p = point(x, y)
+    if (release) {
+      edgeTimer = clearInterval(edgeTimer) as undefined
+      if (!dragging || !sel) return
+      dragging = false
+      const empty = clicks === 1 && sel.a.row === sel.b.row && sel.a.col === sel.b.col
+      const text = empty ? '' : selectedText(rendered.rows, rendered.cont, sel.a, sel.b)
+      if (!text) return void ((sel = undefined), render())
+      copy(text)
+      return notify(`copied ${[...text].length} chars to clipboard`)
+    }
+    if (button === 0) {
+      const now = Date.now()
+      clicks = now - lastClick.t < 400 && x === lastClick.x && y === lastClick.y ? (clicks % 3) + 1 : 1
+      lastClick = { t: now, x, y }
+      if (!p) return
+      sel = clicks === 2 ? wordAt(rendered.rows, rendered.cont, p) : clicks === 3 ? lineAt(rendered.cont, p.row) : { a: p, b: p }
+      dragging = !!sel
+    } else if (button === 32 && dragging && sel) {
+      mouseAt = { x, y }
+      edgeScroll()
+      if (!p || edgeTimer) return render()
+      sel.b = p
+    } else return
+    render()
+  }
   const close = () => process.exit(0)
 
   // Mouse reports are taken out of the input before key parsing.
@@ -179,16 +373,18 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   process.stdin.setRawMode(true)
   process.stdin.on('data', (buf: Buffer) => {
     let wheel = 0
-    const rest = buf.toString('utf8').replace(MOUSE, (_, button: string) => {
-      if (button === '64') wheel += WHEEL
-      if (button === '65') wheel -= WHEEL
+    const rest = buf.toString('utf8').replace(MOUSE, (_, b: string, x: string, y: string, kind: string) => {
+      const button = +b & ~(4 | 8 | 16) // without Shift/Alt/Ctrl
+      if (button === 64) wheel += WHEEL
+      else if (button === 65) wheel -= WHEEL
+      else mouse(button, +x, +y, kind === 'm')
       return ''
     })
     if (wheel) {
       scroll = Math.max(0, scroll + wheel)
       render()
     }
-    if (rest) keys.write(rest)
+    if (rest) feed(keys, rest)
   })
   emitKeypressEvents(keys)
   // ponytail: no bracketed paste, so a pasted newline submits; handle it when multi-line input matters
@@ -197,6 +393,7 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     // Key combinations only when the user asks for one (see DECISIONS.md). Ctrl-C stays: raw mode
     // swallows the terminal's own interrupt, so this is the way out if the input misbehaves.
     if (key.ctrl && key.name === 'c') return close()
+    sel = undefined // typing clears the selection, as in Claude Code
     if (key.name === 'return') return void submit(menu.length ? menu[selected].name : input.trim())
 
     if (menu.length && key.name === 'up') selected = (selected + menu.length - 1) % menu.length
@@ -231,5 +428,6 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
 
   render()
   const setCorner = (text: string) => ((corner = text), render())
-  return { write, status: setStatus, corner: setCorner, close }
+  const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
+  return { write, status: setStatus, corner: setCorner, header: setHeader, close }
 }

@@ -90,6 +90,11 @@ export function openStore(file: string) {
     }
   }
 
+  // Ids of the project's sessions that start with prefix, like a short git hash (the header shows 8
+  // characters). At most 2: more than one means the prefix is too short.
+  const matching = (project: string, prefix: string) =>
+    (db.prepare('SELECT id FROM sessions WHERE substr(id, 1, length(?1)) = ?1 AND project = ?2 LIMIT 2').all(prefix, project) as { id: string }[]).map(r => r.id)
+
   // The project's session with this id, or its most recently used one when no id is given.
   function load(project: string, id?: string): Session | undefined {
     const row = (
@@ -210,5 +215,5 @@ export function openStore(file: string) {
       })
   }
 
-  return { saveTurn, load, sessions, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
+  return { saveTurn, matching, load, sessions, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
 }

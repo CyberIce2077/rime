@@ -19,6 +19,18 @@ test('turns are saved per session and project; no id resumes the most recent ses
   assert.equal(store.load('/other')?.id, 'c')
 })
 
+test('sessions are found by the start of their id, within the project', () => {
+  const store = openStore(':memory:')
+  store.saveTurn('66101df6-aaaa', '/p', turn('one'))
+  store.saveTurn('66101df7-bbbb', '/p', turn('two'))
+  store.saveTurn('66101df8-cccc', '/other', turn('three'))
+  assert.deepEqual(store.matching('/p', '66101df6'), ['66101df6-aaaa'])
+  assert.deepEqual(store.matching('/p', '66101df6-aaaa'), ['66101df6-aaaa'])
+  assert.equal(store.matching('/p', '66101df').length, 2) // too short: matches both
+  assert.deepEqual(store.matching('/p', '66101df8'), []) // another project's
+  assert.deepEqual(store.matching('/p', '%'), []) // no wildcards
+})
+
 test('search finds messages and tool output, optionally within one project', () => {
   const store = openStore(':memory:')
   store.saveTurn('a', '/p', turn('run the tests', 'parses empty config: expected {}, got null'))

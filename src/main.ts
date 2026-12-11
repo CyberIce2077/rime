@@ -15,18 +15,21 @@ import { demoReply, type Reply } from './demo.ts'
 import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
 import { pickSession } from './picker.ts'
 import { hitLine, openStore } from './store.ts'
-import { bar, echo, eye, onRed, orange, startUI, type Command } from './ui.ts'
+import { bar, blue, echo, eye, green, onRed, orange, red, startUI, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.9'
+const VERSION = '0.0.10'
 const project = process.cwd()
+const home = homedir()
+const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project // as shown
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
 
 const dim = (s: string) => styleText('dim', s)
 const count = (s: string) => s.split('\n').length
-const toolLine = (t: ToolCall) => dim(`⏺ ${t.name} ${t.input} → ${count(t.output)} lines, model sees ${count(cap(t.output))}`) + '\n'
+// A tool call: its name as a label, the input, then the output's lines and what the model sees of them.
+const toolLine = (t: ToolCall) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input)}  ${telemetry([['LINES', count(t.output)], ['MODEL_SEES', count(cap(t.output))]])}\n`
 const transcript = (ts: Turn[]) => ts.map(t => echo(t.user) + t.tools.map(toolLine).join('') + `${t.reply}\n\n`).join('')
 
 let branch: string | undefined // the git branch, shown and filtered by in the resume picker
@@ -50,15 +53,27 @@ if (args[0] === '--resume' && !resumeId && process.stdin.isTTY && process.stdout
     // Tools run in the folder Rime starts in, so a session continues in its own folder.
     const dir = /^[\w./~-]+$/.test(picked.project) ? picked.project : `'${picked.project.replaceAll("'", `'\\''`)}'`
     process.stdout.write('\x1b[?1049l\x1b[?25h')
-    console.log(`This session is from another folder. Resume it with:\ncd ${dir} && rime --resume ${picked.id}`)
+    console.log(`This session is from another folder. Resume it with:\n${orange(`cd ${dir} && rime --resume ${picked.id}`)}`)
     process.exit(0)
   }
   resumeId = picked.id
 }
-const resumed = args[0] === '--resume' ? store.load(project, resumeId) : undefined
-if (args[0] === '--resume' && !resumed) {
-  console.error(resumeId ? `No session ${resumeId} for ${project}` : `No session to resume for ${project}`)
-  process.exit(1)
+// The id can be shortened to any start only one of the project's sessions has (the header shows 8).
+// A new session is saved with its first message, so an id shown for a session left empty can't resume.
+let resumed: ReturnType<typeof store.load>
+if (args[0] === '--resume') {
+  const ids = resumeId ? store.matching(project, resumeId) : []
+  resumed = resumeId ? (ids.length === 1 ? store.load(project, ids[0]) : undefined) : store.load(project)
+  if (!resumed) {
+    console.error(
+      red(
+        ids.length > 1 ? `${resumeId} matches more than one session in ${folder}; type more of the id.`
+        : resumeId ? `No session ${resumeId} in ${folder}. A session is saved with its first message.`
+        : `No session to resume in ${folder}.`,
+      ),
+    )
+    process.exit(1)
+  }
 }
 const id = resumed?.id ?? randomUUID()
 let vectors = store.vectors && hasModel()
@@ -72,7 +87,8 @@ const commands: Command[] = [{ name: '/exit', desc: 'Exit Rime', run: () => ui.c
 
 function meter() {
   const { prompt, parts, kept } = assemble(memory, state, turns)
-  return dim(`sends ${k(prompt)} tokens: system ${k(parts.system)} · memory ${k(parts.memory)} · state ${k(parts.state)} · last ${kept} of ${turns.length} turns ${k(parts.turns)}  |  full history ${k(fullHistory(turns))}`)
+  const sends = telemetry([['SENDS', k(prompt)], ['SYSTEM', k(parts.system)], ['MEMORY', k(parts.memory)], ['STATE', k(parts.state)], ['TURNS', `${k(parts.turns)} (LAST ${kept}/${turns.length})`]])
+  return `${sends}${dim('  //  ')}${telemetry([['HISTORY', k(fullHistory(turns))]])}`
 }
 
 // Right-aligned above the input: what the next call sends against the full history.
@@ -80,7 +96,7 @@ function showContext() {
   if (!turns.length) return
   const sent = assemble(memory, state, turns).prompt
   const full = fullHistory(turns)
-  ui.corner(`${dim('CONTEXT')} ${bar(tokens(sent) / tokens(full))} ${dim(`${k(sent)} / ${k(full)}`)}`)
+  ui.corner(`${orange('CONTEXT')} ${bar(tokens(sent) / tokens(full))} ${dim(`${k(sent)} / ${k(full)}`)}`)
 }
 
 // Embed every turn that isn't yet: a new one right after it's saved, then old ones (backfill). Progress
@@ -108,22 +124,34 @@ async function index() {
   }
 }
 
-// Under the input: when the search model downloads, loads, works and stays loaded (it exits after a minute idle).
-let model: EmbedderState = 'off'
+// Under the input: when the search model downloads, loads and works (blue), then that it loaded (green).
+// "loading" shows at least 1 s (a 0.4 s load would just flash), "loaded" for 2 s, like every short
+// confirmation (the clipboard's too). Downloading, indexing and searching show exactly as long as they last.
+let phase: 'off' | 'loading' | 'loaded' = 'off'
+let phaseTimer: NodeJS.Timeout | undefined
+let loadingSince = 0
 let downloading = false
 const showStatus = () =>
   ui.status(
-    downloading ? 'downloading search model…'
-    : model === 'loading' ? 'loading search model…'
-    : left ? `indexing ${left} turn${left === 1 ? '' : 's'}…`
-    : model === 'ready' ? 'search model loaded'
+    downloading ? blue('downloading search model…')
+    : phase === 'loading' ? blue('loading search model…')
+    : left ? blue(`indexing ${left} turn${left === 1 ? '' : 's'}…`)
+    : phase === 'loaded' ? green('search model loaded')
     : '',
   )
-watch(s => ((model = s), showStatus()))
+const after = (ms: number, next: typeof phase, then?: () => void) =>
+  (phaseTimer = setTimeout(() => ((phase = next), showStatus(), then?.()), ms))
+watch((s: EmbedderState) => {
+  clearTimeout(phaseTimer)
+  if (s === 'loading') (phase = 'loading'), (loadingSince = Date.now())
+  else if (s === 'ready') after(Math.max(0, loadingSince + 1000 - Date.now()), 'loaded', () => after(2000, 'off'))
+  else phase = 'off' // exited (a minute idle) or failed
+  showStatus()
+})
 
 // Demo of the coming recall tool: hybrid search over every session of every project, as short hit lines.
 async function recall(query: string): Promise<Reply> {
-  ui.status('searching…')
+  ui.status(blue('searching…'))
   const vector = vectors ? (await embed([query], true).catch(() => []))[0] : undefined
   showStatus()
   const hits = store.search(query, undefined, 10, vector).map(hitLine).join('\n') || '(no matches)'
@@ -136,7 +164,7 @@ async function recall(query: string): Promise<Reply> {
 async function handle(line: string) {
   if (line.startsWith('/')) {
     const c = commands.find(c => c.name === line.split(' ')[0])
-    return c ? c.run() : ui.write(`Unknown command ${line}. Type / to see the commands.\n\n`)
+    return c ? c.run() : ui.write(`${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
   }
   const query = line.match(/^recall\b:?\s*(.+)/i)?.[1]
   const r = query ? await recall(query) : demoReply(line, memory, state)
@@ -150,13 +178,14 @@ async function handle(line: string) {
   const turn = { user: line, tools: r.tools, reply: r.reply }
   turns.push(turn)
   store.saveTurn(id, project, turn, branch)
+  if (turns.length === 1) ui.header(header()) // saved: the session id can be resumed now
   void index()
   ui.write(`\n${meter()}\n\n`)
   showContext()
 }
 
 // Like Claude Code: after exiting, say how to come back to this conversation.
-const farewell = () => (turns.length ? `\nResume this session with:\nrime --resume ${id}\n` : '')
+const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`rime --resume ${id}`)}\n` : '')
 
 const ui = startUI(commands, handle, farewell)
 // First run (or the model was deleted): fetch it in the background; search is keywords only until it lands.
@@ -167,22 +196,20 @@ if (downloading) {
   download()
     .then(() => (vectors = true))
     .catch(() => {})
-    .finally(() => ((downloading = false), showStatus(), void index()))
+    .finally(() => ((downloading = false), ui.header(header()), showStatus(), void index()))
 }
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
-// (The download shows in the hint line, so search here is what works right now.)
-const home = homedir()
-const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project
-const telemetry = (pairs: [string, string][]) => pairs.map(([key, value]) => orange(`${key}:`) + dim(value)).join('  ')
+// Redrawn when it changes: SEARCH once the model is downloaded, SESSION from NEW to the id once the first
+// message is saved (only then can it be resumed).
 const stripes = orange('╱'.repeat(8))
-ui.write(
+const header = () =>
   [
     ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'DEMO'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', id.slice(0, 8)]])}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'DEMO'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
-  ].join('\n') + '\n\n',
-)
+  ].join('\n') + '\n\n'
+ui.header(header())
 ui.write(transcript(turns))
 if (turns.length) ui.write(`${meter()}\n\n`)
 showContext()

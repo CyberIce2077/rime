@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bar, cells, suggest, wrap, type Command } from './ui.ts'
+import { bar, cells, highlight, lineAt, selectedText, suggest, wordAt, wrap, type Command } from './ui.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
   assert.deepEqual(wrap('abcdefg', 3), ['abc', 'def', 'g'])
@@ -30,4 +30,33 @@ test('bar fills its share of cells, clamped to 0–1', () => {
   assert.equal(bar(0.25), '▰▰▱▱▱▱▱▱') // plain: tests don't run in a colour terminal
   assert.equal(bar(2, 4), '▰▰▰▰')
   assert.equal(bar(-1, 3), '▱▱▱')
+})
+
+test('selection: reverse video on the selected cells, text joined like a terminal copies it', () => {
+  assert.equal(highlight('\x1b[2mabcd\x1b[22m', 1, 3), '\x1b[2ma\x1b[7mbc\x1b[27md\x1b[22m')
+  assert.equal(highlight('ab', 1, Infinity), 'a\x1b[7mb\x1b[27m')
+  assert.equal(highlight('霧氷x', 2, 4), '霧\x1b[7m氷\x1b[27mx') // wide characters: 2 cells each
+  const rows = ['\x1b[2m❯\x1b[22m hello wor', 'ld  ', 'next line ']
+  const cont = [false, true, false] // row 1 wraps row 0
+  assert.equal(selectedText(rows, cont, { row: 0, col: 2 }, { row: 2, col: 3 }), 'hello world\nnext')
+  assert.equal(selectedText(rows, cont, { row: 2, col: 3 }, { row: 0, col: 2 }), 'hello world\nnext') // dragged upwards
+  assert.equal(selectedText(rows, cont, { row: 1, col: Infinity }, { row: 2, col: 99 }), '\nnext line')
+})
+
+test('double-click selects a word (across a wrap), triple-click the whole line', () => {
+  const rows = ['\x1b[2m⏺\x1b[22m READ src/con', 'fig.ts now', 'next']
+  const cont = [false, true, false]
+  const word = (row: number, col: number) => {
+    const w = wordAt(rows, cont, { row, col })
+    return w && selectedText(rows, cont, w.a, w.b)
+  }
+  assert.equal(word(0, 9), 'src/config.ts') // a path split by the wrap stays whole
+  assert.equal(word(1, 2), 'src/config.ts')
+  assert.equal(word(0, 2), 'READ')
+  assert.equal(word(0, 0), '⏺') // not a word character: on its own
+  assert.equal(word(1, 50), undefined) // past the end of the row
+  assert.deepEqual(wordAt(['a霧氷 b'], [false], { row: 0, col: 2 }), { a: { row: 0, col: 0 }, b: { row: 0, col: 4 } })
+  const line = lineAt(cont, 1)
+  assert.equal(selectedText(rows, cont, line.a, line.b), '⏺ READ src/config.ts now')
+  assert.deepEqual(lineAt(cont, 2), { a: { row: 2, col: 0 }, b: { row: 2, col: Infinity } })
 })
