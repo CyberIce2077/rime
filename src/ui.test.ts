@@ -1,13 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { padding, suggest, wrap, type Command } from './ui.ts'
-
-test('padding keeps the input region on the last row', () => {
-  assert.equal(padding(8, 0, 5), 3) // menu closed: 3 blank rows above the shorter region
-  assert.equal(padding(5, 0, 8), 0) // menu opened: the region grows and scrolls the screen
-  assert.equal(padding(5, 2, 5), 0) // new output fills the space instead
-  assert.equal(padding(8, 2, 5), 1)
-})
+import { suggest, wrap, type Command } from './ui.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
   assert.deepEqual(wrap('abcdefg', 3), ['abc', 'def', 'g'])

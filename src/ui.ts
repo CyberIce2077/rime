@@ -1,10 +1,15 @@
-// Terminal UI like Claude Code's: output goes into the terminal's own scrollback (native wheel scrolling
-// and text selection), and the input box stays anchored to the window's last row. "/" opens a command menu.
+// Full-screen terminal UI like Claude Code's: the alternate screen (so exiting restores the terminal
+// exactly as it was), the conversation on top, the input pinned to the bottom, the mouse wheel scrolling
+// the conversation, and "/" opening a command menu above the input.
 import { createInterface, emitKeypressEvents } from 'node:readline'
+import { PassThrough } from 'node:stream'
 import { styleText } from 'node:util'
 
 export type Command = { name: string; desc: string; run: () => void | Promise<void> }
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
+
+const MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g // SGR mouse report; button 64 = wheel up, 65 = wheel down
+const WHEEL = 1 // rows per wheel event; terminals already send one event per line scrolled
 
 // Commands matching what's typed, while the input is a single "/word".
 export const suggest = (input: string, commands: Command[]) =>
@@ -39,89 +44,68 @@ export function wrap(line: string, w: number): string[] {
   return rows
 }
 
-// How many blank rows to put above the live region so it still ends on the window's last row.
-// The region's top sits `height` rows above the bottom; `committed` + `rows` are written from there.
-export const padding = (height: number, committed: number, rows: number) => Math.max(0, height - committed - rows)
+// How a sent message shows in the conversation.
+export const echo = (line: string) => `${styleText('dim', '›')} ${line}\n\n`
 
-export function startUI(commands: Command[], onSubmit: (line: string) => Promise<void>) {
+// `farewell` is printed in the restored terminal on exit (e.g. how to resume the session).
+export function startUI(commands: Command[], onSubmit: (line: string) => Promise<void>, farewell: () => string) {
   const out = process.stdout
   const tty = process.stdin.isTTY && out.isTTY
   if (!tty) {
-    // Piped input: plain line loop, no live region (used for scripted runs).
+    // Piped input: plain line loop, no screen (used for scripted runs).
+    process.on('exit', () => out.write(farewell()))
     ;(async () => {
       for await (const line of createInterface({ input: process.stdin })) if (line.trim()) await onSubmit(line.trim())
     })()
     return { write: (text: string) => void out.write(text), close: () => process.exit(0) }
   }
 
+  const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
+  let pending = '' // streamed output without its newline yet
   let input = ''
   let cursor = 0
   let selected = 0
+  let scroll = 0 // rows scrolled up from the bottom
   let busy = false
-  let pending = '' // streamed output without its newline yet; shown at the top of the live region
-  let height = 1 // rows the live region takes; it always ends on the window's last row
-  let gap = 0 // blank rows directly above the region, left when it shrank
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
-  function live() {
+  function render() {
     const w = width()
-    const rule = styleText('dim', '─'.repeat(w))
-    const rows = pending ? wrap(pending, w) : []
-    rows.push(rule)
-    const top = rows.length
-    rows.push(...wrap('› ' + input, w), rule)
+    const h = out.rows || 24
 
+    // The command menu sits above the input box. Hints in a column like Claude Code's: names at column 4,
+    // hints starting ~42% across (measured from a Claude Code screenshot: column 62 of 139).
     const menu = suggest(input, commands)
     selected = Math.min(selected, Math.max(0, menu.length - 1))
-    const pad = Math.max(0, ...menu.map(c => c.name.length)) + 4
-    menu.forEach((c, i) => {
-      const name = `${i === selected ? '› ' : '  '}${c.name.padEnd(pad)}`.slice(0, w)
+    const column = Math.max(Math.floor(w * 0.42), ...menu.map(c => c.name.length + 4))
+    const live = menu.map((c, i) => {
+      const name = `  ${i === selected ? '› ' : '  '}${c.name.padEnd(column)}`.slice(0, w)
       const desc = c.desc.slice(0, Math.max(0, w - name.length))
-      rows.push(i === selected ? styleText('cyan', name + desc) : name + styleText('dim', desc))
+      return i === selected ? styleText('cyan', name + desc) : name + styleText('dim', desc)
     })
-    if (!menu.length) rows.push(styleText('dim', busy ? '  responding…' : '  / for commands · ctrl-d to quit'))
+    const rule = styleText('dim', '─'.repeat(w))
+    const inputTop = live.length + 1
+    live.push(rule, ...wrap('› ' + input, w), rule, styleText('dim', busy ? '  responding…' : '  / for commands'))
+
+    const body = [...lines, ...(pending ? [pending] : [])].flatMap(l => wrap(l, w))
+    const space = Math.max(0, h - live.length)
+    scroll = Math.min(scroll, Math.max(0, body.length - space))
+    const end = body.length - scroll
+    const view = body.slice(Math.max(0, end - space), end)
+    while (view.length < space) view.push('')
 
     const pos = 2 + cursor // after "› "
-    return { rows, row: top + Math.floor(pos / w), col: pos % w }
+    const row = space + inputTop + Math.floor(pos / w) + 1 // 1-based
+    const screen = [...view, ...live].slice(0, h).map(r => r + '\x1b[0m\x1b[K').join('\r\n')
+    out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${(pos % w) + 1}H\x1b[?25h`)
   }
 
-  const screenRows = () => out.rows || 24
-  const cursorTo = (row: number, col: number) => `\x1b[${screenRows() - height + 1 + row};${col + 1}H\x1b[?25h`
-
-  // Print `committed` rows into scrollback above the live region, then redraw the region on the last rows.
-  // Positions are absolute: the region's top is always `height` rows above the window's bottom.
-  function draw(committed: string[] = []) {
-    const { rows, row, col } = live()
-    const reuse = committed.length ? gap : 0 // new output fills the blank gap above the region first
-    const blank = Array<string>(padding(height + reuse, committed.length, rows.length)).fill('')
-    gap = (committed.length ? 0 : gap) + blank.length
-    const top = Math.max(1, screenRows() - height - reuse + 1)
-    height = rows.length
-    out.write(
-      `\x1b[?25l\x1b[${top};1H\x1b[J` + [...committed, ...blank, ...rows].map(r => r + '\x1b[0m').join('\r\n') + cursorTo(row, col),
-    )
-  }
-
-  // After a resize the terminal has reflowed everything, so repaint the whole window:
-  // the end of the conversation on top, the live region on the last rows.
-  // ponytail: whole history kept in memory and rewrapped on each resize
-  function repaint() {
-    const { rows, row, col } = live()
-    const space = Math.max(0, screenRows() - rows.length)
-    const body = space ? history.flatMap(l => wrap(l, width())).slice(-space) : []
-    const blank = Array<string>(space - body.length).fill('')
-    gap = body.length ? 0 : space
-    height = rows.length
-    out.write('\x1b[?25l\x1b[H' + [...blank, ...body, ...rows].map(r => r + '\x1b[0m\x1b[K').join('\r\n') + '\x1b[J' + cursorTo(row, col))
-  }
-
-  const history: string[] = [] // finished output lines, for repainting after a resize
   function write(text: string) {
-    const lines = (pending + text).split('\n')
-    pending = lines.pop()!
-    history.push(...lines)
-    draw(lines.flatMap(l => wrap(l, width())))
+    const parts = (pending + text).split('\n')
+    pending = parts.pop()!
+    lines.push(...parts)
+    render()
   }
 
   const set = (s: string) => {
@@ -133,52 +117,71 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   async function submit(line: string) {
     if (busy || !line) return
     set('')
+    scroll = 0
     busy = true
-    write(`${styleText('dim', '›')} ${line}\n\n`)
+    write(echo(line))
     try {
       await onSubmit(line)
     } finally {
       busy = false
-      draw()
+      render()
     }
   }
 
-  // On exit, leave the frame in scrollback and put the shell prompt below it.
-  process.on('exit', () => out.write(`\x1b[${screenRows()};1H\r\n\x1b[?25h`))
+  // Alternate screen + mouse reporting (SGR), like Claude Code. On exit the terminal comes back exactly
+  // as it was before Rime started, and the farewell is printed there.
+  // Text selection needs the terminal's override while Rime runs (Terminal: ⌘R; iTerm2: hold ⌥).
+  out.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h')
+  process.on('exit', () => out.write(`\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
   const close = () => process.exit(0)
 
-  emitKeypressEvents(process.stdin)
+  // Mouse reports are taken out of the input before key parsing.
+  // ponytail: a mouse report split across two reads leaks as typed text; buffer it if that ever shows up
+  const keys = new PassThrough()
   process.stdin.setRawMode(true)
+  process.stdin.on('data', (buf: Buffer) => {
+    let wheel = 0
+    const rest = buf.toString('utf8').replace(MOUSE, (_, button: string) => {
+      if (button === '64') wheel += WHEEL
+      if (button === '65') wheel -= WHEEL
+      return ''
+    })
+    if (wheel) {
+      scroll = Math.max(0, scroll + wheel)
+      render()
+    }
+    if (rest) keys.write(rest)
+  })
+  emitKeypressEvents(keys)
   // ponytail: no bracketed paste, so a pasted newline submits; handle it when multi-line input matters
-  process.stdin.on('keypress', (str: string | undefined, key: Key = {}) => {
+  keys.on('keypress', (str: string | undefined, key: Key = {}) => {
     const menu = suggest(input, commands)
-    if (key.ctrl && key.name === 'c') return input ? (set(''), draw()) : close()
-    if (key.ctrl && key.name === 'd') return input ? undefined : close()
+    // Key combinations only when the user asks for one (see DECISIONS.md). Ctrl-C stays: raw mode
+    // swallows the terminal's own interrupt, so this is the way out if the input misbehaves.
+    if (key.ctrl && key.name === 'c') return close()
     if (key.name === 'return') return void submit(menu.length ? menu[selected].name : input.trim())
 
     if (menu.length && key.name === 'up') selected = (selected + menu.length - 1) % menu.length
     else if (menu.length && key.name === 'down') selected = (selected + 1) % menu.length
     else if (menu.length && key.name === 'tab') set(menu[selected].name)
-    else if (key.name === 'escape' || (key.ctrl && key.name === 'u')) set('')
+    else if (key.name === 'escape') set('')
     else if (key.name === 'backspace' && cursor) {
       input = input.slice(0, cursor - 1) + input.slice(cursor)
       cursor--
     } else if (key.name === 'delete') input = input.slice(0, cursor) + input.slice(cursor + 1)
     else if (key.name === 'left') cursor = Math.max(0, cursor - 1)
     else if (key.name === 'right') cursor = Math.min(input.length, cursor + 1)
-    else if (key.name === 'home' || (key.ctrl && key.name === 'a')) cursor = 0
-    else if (key.name === 'end' || (key.ctrl && key.name === 'e')) cursor = input.length
+    else if (key.name === 'home') cursor = 0
+    else if (key.name === 'end') cursor = input.length
     else if (str && !key.ctrl && !key.meta && str >= ' ') {
       input = input.slice(0, cursor) + str + input.slice(cursor)
       cursor += str.length
       selected = 0
     } else return
-    draw()
+    render()
   })
-  out.on('resize', repaint)
+  out.on('resize', render)
 
-  // Start with a blank window: push the shell's content into scrollback, cursor on the last row.
-  out.write('\r\n'.repeat(out.rows || 24))
-  draw()
+  render()
   return { write, close }
 }

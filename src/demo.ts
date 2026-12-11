@@ -1,19 +1,28 @@
 // Demo backend for 0.0.1: canned replies, no model. Swapped for Claude and the local model later.
 import type { ToolCall } from './context.ts'
 
-export type Reply = { tools: ToolCall[]; reply: string; state?: string }
+export type Reply = { tools: ToolCall[]; reply: string; memory?: string; state?: string }
 
 const lines = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i + 1)).join('\n')
 
-export function demoReply(input: string, state: string): Reply {
+export function demoReply(input: string, memory: string, state: string): Reply {
   const q = input.toLowerCase()
 
-  const note = input.match(/^(remember|note|decide)\b:?\s*(.+)/i)
-  if (note) {
+  const remember = input.match(/^remember\b:?\s*(.+)/i)
+  if (remember) {
     return {
-      tools: [{ name: 'update_state', input: note[2], output: 'ok' }],
-      state: `${state}- ${note[2]}\n`,
-      reply: 'Saved to the state file. It goes into every prompt, so this survives after the old turns drop out.',
+      tools: [{ name: 'update_memory', input: remember[1], output: 'ok' }],
+      memory: `${memory}- ${remember[1]}\n`,
+      reply: 'Saved to the project memory. Every session in this folder gets it in every prompt.',
+    }
+  }
+
+  const todo = input.match(/^todo\b:?\s*(.+)/i)
+  if (todo) {
+    return {
+      tools: [{ name: 'update_state', input: todo[1], output: 'ok' }],
+      state: `${state}- [ ] ${todo[1]}\n`,
+      reply: "Added to this session's task state. It goes into every prompt, so it survives after the old turns drop out.",
     }
   }
 
@@ -35,6 +44,6 @@ export function demoReply(input: string, state: string): Reply {
 
   return {
     tools: [],
-    reply: 'Demo mode: no model is connected yet. Try "run the tests", "read the config" or "remember we use SQLite", then /prompt to see exactly what would be sent.',
+    reply: 'Demo mode: no model is connected yet. Try "run the tests", "read the config", "remember we use SQLite" (project memory) or "todo add search" (task state), and watch the line under each reply: what the next call would send vs the full history.',
   }
 }

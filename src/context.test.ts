@@ -11,18 +11,20 @@ test('cap keeps short output and elides the middle of long output', () => {
   assert.equal(out.at(-1), 'line 99')
 })
 
-test('assemble sends the state and only the last turns, capped', () => {
-  const { tools } = demoReply('run the tests', '')
+test('assemble sends memory, state and only the last turns, capped', () => {
+  const { tools } = demoReply('run the tests', '', '')
   const turns = Array.from({ length: 10 }, (_, i) => ({ user: `q${i}`, tools, reply: `a${i}` }))
-  const { prompt, kept } = assemble('- we use SQLite\n', turns, 4)
+  const { prompt, kept } = assemble('- we use SQLite\n', '- [ ] add search\n', turns, 4)
   assert.equal(kept, 4)
-  assert.ok(prompt.includes('- we use SQLite'))
+  assert.ok(prompt.includes('# Project memory\n- we use SQLite'))
+  assert.ok(prompt.includes('# Task state\n- [ ] add search'))
   assert.ok(!prompt.includes('user: q5'))
   assert.ok(prompt.includes('user: q6'))
   assert.ok(prompt.includes('399 passed, 1 failed')) // the tail survives capping
   assert.ok(prompt.length < fullHistory(turns).length / 10)
 })
 
-test('remember goes to the state file', () => {
-  assert.equal(demoReply('remember we use SQLite', '- a\n').state, '- a\n- we use SQLite\n')
+test('remember goes to the project memory, todo to the task state', () => {
+  assert.equal(demoReply('remember we use SQLite', '- a\n', '').memory, '- a\n- we use SQLite\n')
+  assert.equal(demoReply('todo add search', '', '').state, '- [ ] add search\n')
 })
