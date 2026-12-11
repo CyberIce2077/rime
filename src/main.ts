@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Rime 0.0.5: the demo backend behind a Claude-style terminal UI, with sessions in SQLite and hybrid
+// Rime: the demo backend behind a Claude-style terminal UI, with sessions in SQLite and hybrid
 // search (keywords + embeddings) over them. Shows what each call would send (system + project memory +
 // task state + last turns, capped tool output) next to the full history.
 // Usage: rime                  start a new session
@@ -20,6 +20,7 @@ import { echo, startUI, type Command } from './ui.ts'
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
+const VERSION = '0.0.6'
 const project = process.cwd()
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
 
@@ -160,7 +161,7 @@ if (downloading) {
     .finally(() => ((downloading = false), showStatus(), void index()))
 }
 const search = vectors ? 'search: keywords + meaning' : downloading ? 'search: keywords only, downloading the embedding model (37MB)' : 'search: keywords only'
-ui.write(`rime 0.0.5 · demo backend, no model connected · ${search}\n\n`)
+ui.write(`rime ${VERSION} · demo backend, no model connected · ${search}\n\n`)
 ui.write(transcript(turns))
 if (turns.length) ui.write(`${meter()}\n\n`)
 void index()

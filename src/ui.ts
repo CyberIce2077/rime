@@ -8,6 +8,13 @@ import { styleText } from 'node:util'
 export type Command = { name: string; desc: string; run: () => void | Promise<void> }
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
 
+// Palette (docs/DESIGN.md): orange for structure and what's selected, dim orange for rules, colour fills
+// for states. 256-colour codes work in every terminal; plain text with NO_COLOR or without a colour terminal.
+const colors = process.stdout.hasColors?.(256) ?? false
+const fg = (n: number) => (s: string) => (colors ? `\x1b[38;5;${n}m${s}\x1b[39m` : s)
+export const orange = fg(208)
+export const orangeDim = fg(94)
+
 const MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g // SGR mouse report; button 64 = wheel up, 65 = wheel down
 const WHEEL = 1 // rows per wheel event; terminals already send one event per line scrolled
 
@@ -85,11 +92,11 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     const live = menu.map((c, i) => {
       const name = `  ${i === selected ? '› ' : '  '}${c.name.padEnd(column)}`.slice(0, w)
       const desc = c.desc.slice(0, Math.max(0, w - name.length))
-      return i === selected ? styleText('cyan', name + desc) : name + styleText('dim', desc)
+      return i === selected ? orange(name + desc) : name + styleText('dim', desc)
     })
-    const rule = styleText('dim', '─'.repeat(w))
+    const rule = orangeDim('─'.repeat(w))
     const inputTop = live.length + 1
-    live.push(rule, ...wrap('› ' + input, w), rule, styleText('dim', `  ${busy ? 'responding…' : '/ for commands'}${status ? ` · ${status}` : ''}`))
+    live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, styleText('dim', `  ${busy ? 'responding…' : '/ for commands'}${status ? ` · ${status}` : ''}`))
 
     const body = [...lines, ...(pending ? [pending] : [])].flatMap(l => wrap(l, w))
     const space = Math.max(0, h - live.length)
@@ -98,7 +105,7 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     const view = body.slice(Math.max(0, end - space), end)
     while (view.length < space) view.push('')
 
-    const pos = 2 + cursor // after "› "
+    const pos = 2 + cursor // after "❯ "
     const row = space + inputTop + Math.floor(pos / w) + 1 // 1-based
     const screen = [...view, ...live].slice(0, h).map(r => r + '\x1b[0m\x1b[K').join('\r\n')
     out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${(pos % w) + 1}H\x1b[?25h`)

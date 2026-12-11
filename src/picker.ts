@@ -6,7 +6,7 @@ import { emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { styleText } from 'node:util'
 import type { SessionRow } from './store.ts'
-import { wrap } from './ui.ts'
+import { orange, orangeDim, wrap } from './ui.ts'
 
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
 export type PickerOptions = {
@@ -17,8 +17,9 @@ export type PickerOptions = {
   preview: (r: SessionRow) => string // the conversation as Rime shows it
 }
 
-// The main window's palette (ui.ts): cyan for what's selected or active, dim for rules and hints.
-const accent = (s: string) => styleText('cyan', s)
+// The main window's palette (ui.ts): orange for what's selected or active, dim orange for rules and the
+// idle box, dim for details and hints.
+const accent = orange
 const gray = (s: string) => styleText('dim', s)
 const bold = (s: string) => `\x1b[1m${s}\x1b[22m`
 const italic = (s: string) => `\x1b[3m${s}\x1b[23m`
@@ -91,7 +92,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
     const list = shown()
     sel = Math.min(sel, Math.max(0, list.length - 1))
     let cursor: [number, number] | undefined // row, column (1-based) when an input has focus
-    const screen = ['', gray('─'.repeat(w))]
+    const screen = ['', orangeDim('─'.repeat(w))]
 
     if (mode === 'preview') {
       const r = list[sel]
@@ -102,7 +103,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       const view = body.slice(Math.max(0, end - space), end)
       while (view.length < space) view.unshift('')
       const meta = [ago(r.updated, Date.now(), true), `${r.turns * 2} messages`, r.branch].filter(Boolean).join(' · ')
-      screen.splice(0, 2, ...view, gray('─'.repeat(w)), `  ${fit(meta, w - 2)}`, `  ${gray('↑/↓ to scroll · Enter to resume · Esc to go back')}`)
+      screen.splice(0, 2, ...view, orangeDim('─'.repeat(w)), `  ${fit(meta, w - 2)}`, `  ${gray('↑/↓ to scroll · Enter to resume · Esc to go back')}`)
     } else {
       const bw = w - 3 // box from column 3 to the spare column
       const overflow = (n: number, cap: number) => (n > cap ? gray(` (${sel + 1} of ${n})`) : '')
@@ -119,7 +120,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       const cap = Math.max(1, Math.floor((h - 10 - hint.length + 1) / 3)) // 3 rows per session
       screen.push(`  ${bold('Resume session')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
       const searching = mode === 'list' && focus === 'search'
-      screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? accent : gray, bw))
+      screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? accent : orangeDim, bw))
       if (searching) cursor = [5, 7 + Math.min(query.length, bw - 6)]
 
       if (mode === 'rename') {
