@@ -1,6 +1,6 @@
 {
   "name": "rime",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "A coding CLI that never runs out of context.",
   "private": true,
   "type": "module",

@@ -15,12 +15,12 @@ import { demoReply, type Reply } from './demo.ts'
 import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
 import { pickSession } from './picker.ts'
 import { hitLine, openStore } from './store.ts'
-import { echo, startUI, type Command } from './ui.ts'
+import { echo, onOrange, orange, startUI, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.6'
+const VERSION = '0.0.7'
 const project = process.cwd()
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
 
@@ -161,7 +161,16 @@ if (downloading) {
     .finally(() => ((downloading = false), showStatus(), void index()))
 }
 const search = vectors ? 'search: keywords + meaning' : downloading ? 'search: keywords only, downloading the embedding model (37MB)' : 'search: keywords only'
-ui.write(`rime ${VERSION} · demo backend, no model connected · ${search}\n\n`)
+// Header in Claude Code's place and shape: a 3-row badge (霧氷, "rime ice"), name + version, backend, folder.
+const home = homedir()
+const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project
+ui.write(
+  [
+    ` ${orange('▄▄▄▄▄▄')}  ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
+    ` ${onOrange(' 霧氷 ')}  ${dim(`demo backend, no model connected · ${search}`)}`,
+    ` ${orange('▀▀▀▀▀▀')}  ${dim(folder)}`,
+  ].join('\n') + '\n\n',
+)
 ui.write(transcript(turns))
 if (turns.length) ui.write(`${meter()}\n\n`)
 void index()

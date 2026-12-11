@@ -3,7 +3,7 @@
 // the conversation, and "/" opening a command menu above the input.
 import { createInterface, emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
-import { styleText } from 'node:util'
+import { stripVTControlCharacters, styleText } from 'node:util'
 
 export type Command = { name: string; desc: string; run: () => void | Promise<void> }
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
@@ -14,6 +14,9 @@ const colors = process.stdout.hasColors?.(256) ?? false
 const fg = (n: number) => (s: string) => (colors ? `\x1b[38;5;${n}m${s}\x1b[39m` : s)
 export const orange = fg(208)
 export const orangeDim = fg(94)
+// A filled badge: bold black text on a colour, like the panels' state fills.
+const fill = (n: number) => (s: string) => (colors ? `\x1b[48;5;${n};30;1m${s}\x1b[22;39;49m` : s)
+export const onOrange = fill(208)
 
 const MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g // SGR mouse report; button 64 = wheel up, 65 = wheel down
 const WHEEL = 1 // rows per wheel event; terminals already send one event per line scrolled
@@ -22,8 +25,15 @@ const WHEEL = 1 // rows per wheel event; terminals already send one event per li
 export const suggest = (input: string, commands: Command[]) =>
   /^\/\S*$/.test(input) ? commands.filter(c => c.name.startsWith(input)) : []
 
-// Split a line into rows of w visible chars; ANSI style codes don't count toward the width.
-// ponytail: splits mid-word and counts 1 cell per char (wide chars/emoji miscount); word wrap when it bothers
+// East Asian wide and fullwidth characters (kanji, kana, hangul) and most emoji take 2 terminal cells.
+// ponytail: main ranges only, not the full Unicode width table; add ranges when something misaligns
+const WIDE = /[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6\u{1f300}-\u{1f64f}\u{1f900}-\u{1f9ff}\u{20000}-\u{3fffd}]/u
+const width1 = (ch: string) => (WIDE.test(ch) ? 2 : 1)
+// Terminal cells a string takes on screen.
+export const cells = (s: string) => [...stripVTControlCharacters(s)].reduce((n, ch) => n + width1(ch), 0)
+
+// Split a line into rows of w terminal cells; ANSI style codes don't count, wide characters count 2.
+// ponytail: splits mid-word; word wrap when it bothers
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/y
 export function wrap(line: string, w: number): string[] {
   const rows: string[] = []
@@ -39,13 +49,16 @@ export function wrap(line: string, w: number): string[] {
       i += m[0].length
       continue
     }
-    if (visible === w) {
+    const ch = String.fromCodePoint(line.codePointAt(i)!)
+    const n = width1(ch)
+    if (visible && visible + n > w) {
       rows.push(row)
       row = style
       visible = 0
     }
-    row += line[i++]
-    visible++
+    row += ch
+    i += ch.length
+    visible += n
   }
   rows.push(row)
   return rows
@@ -105,10 +118,13 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     const view = body.slice(Math.max(0, end - space), end)
     while (view.length < space) view.push('')
 
-    const pos = 2 + cursor // after "❯ "
-    const row = space + inputTop + Math.floor(pos / w) + 1 // 1-based
+    // Cursor (1-based) at the end of the input before it, wrapped the same way as the input itself.
+    const before = wrap(`❯ ${input.slice(0, cursor)}`, w)
+    let row = space + inputTop + before.length
+    let col = cells(before.at(-1)!) + 1
+    if (col > w) (row++, (col = 1))
     const screen = [...view, ...live].slice(0, h).map(r => r + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${(pos % w) + 1}H\x1b[?25h`)
+    out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H\x1b[?25h`)
   }
 
   function write(text: string) {
