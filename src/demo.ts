@@ -44,6 +44,6 @@ export function demoReply(input: string, memory: string, state: string): Reply {
 
   return {
     tools: [],
-    reply: 'Demo mode: no model is connected yet. Try "run the tests", "read the config", "remember we use SQLite" (project memory) or "todo add search" (task state), and watch the line under each reply: what the next call would send vs the full history.',
+    reply: 'Demo mode: no model is connected yet. Try "run the tests", "read the config", "remember we use SQLite" (project memory), "todo add search" (task state) or "recall <anything>" (search every session), and watch the line under each reply: what the next call would send vs the full history.',
   }
 }

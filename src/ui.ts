@@ -56,8 +56,9 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     process.on('exit', () => out.write(farewell()))
     ;(async () => {
       for await (const line of createInterface({ input: process.stdin })) if (line.trim()) await onSubmit(line.trim())
+      process.exit(0) // input ended: exit now, not when the embedder child goes idle
     })()
-    return { write: (text: string) => void out.write(text), close: () => process.exit(0) }
+    return { write: (text: string) => void out.write(text), status: (_: string) => {}, close: () => process.exit(0) }
   }
 
   const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
@@ -67,6 +68,8 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   let selected = 0
   let scroll = 0 // rows scrolled up from the bottom
   let busy = false
+  let status = '' // what runs in the background (the search model), after the hint
+  let statusTimer: NodeJS.Timeout | undefined
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
@@ -86,7 +89,7 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     })
     const rule = styleText('dim', '─'.repeat(w))
     const inputTop = live.length + 1
-    live.push(rule, ...wrap('› ' + input, w), rule, styleText('dim', busy ? '  responding…' : '  / for commands'))
+    live.push(rule, ...wrap('› ' + input, w), rule, styleText('dim', `  ${busy ? 'responding…' : '/ for commands'}${status ? ` · ${status}` : ''}`))
 
     const body = [...lines, ...(pending ? [pending] : [])].flatMap(l => wrap(l, w))
     const space = Math.max(0, h - live.length)
@@ -182,6 +185,15 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   })
   out.on('resize', render)
 
+  // Background status, redrawn at most every 100 ms (backfill can change it many times a second).
+  function setStatus(text: string) {
+    status = text
+    statusTimer ??= setTimeout(() => {
+      statusTimer = undefined
+      render()
+    }, 100)
+  }
+
   render()
-  return { write, close }
+  return { write, status: setStatus, close }
 }

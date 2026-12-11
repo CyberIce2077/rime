@@ -1,0 +1,235 @@
+// The `rime --resume` session picker, like Claude Code's (layout and keys recorded from
+// `claude --resume`, 2026-12-11; colours from Rime's main window): type to search, ↑/↓ to pick, Space to preview, Ctrl+R to rename,
+// Ctrl+A for all projects, Ctrl+B for the current branch only, Enter to resume, Esc to close.
+import { basename } from 'node:path'
+import { emitKeypressEvents } from 'node:readline'
+import { PassThrough } from 'node:stream'
+import { styleText } from 'node:util'
+import type { SessionRow } from './store.ts'
+import { wrap } from './ui.ts'
+
+type Key = { name?: string; ctrl?: boolean; meta?: boolean }
+export type PickerOptions = {
+  project: string
+  branch?: string // current git branch; no Ctrl+B outside a repo
+  list: (project?: string) => SessionRow[] // undefined = every project
+  rename: (id: string, name: string) => void
+  preview: (r: SessionRow) => string // the conversation as Rime shows it
+}
+
+// The main window's palette (ui.ts): cyan for what's selected or active, dim for rules and hints.
+const accent = (s: string) => styleText('cyan', s)
+const gray = (s: string) => styleText('dim', s)
+const bold = (s: string) => `\x1b[1m${s}\x1b[22m`
+const italic = (s: string) => `\x1b[3m${s}\x1b[23m`
+
+// "now", "12 seconds ago", "1 day ago"; short: "6s ago", "3m ago".
+export function ago(iso: string, now = Date.now(), short = false) {
+  const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000))
+  if (s < 5) return 'now'
+  const [n, unit] = s < 60 ? [s, 'second'] : s < 3600 ? [Math.floor(s / 60), 'minute'] : s < 86400 ? [Math.floor(s / 3600), 'hour'] : [Math.floor(s / 86400), 'day']
+  return short ? `${n}${unit[0]} ago` : `${n} ${unit}${n === 1 ? '' : 's'} ago`
+}
+
+// "512B", "715.8KB", "2MB"
+export const size = (b: number) => (b < 1024 ? `${b}B` : b < 1048576 ? `${+(b / 1024).toFixed(1)}KB` : `${+(b / 1048576).toFixed(1)}MB`)
+
+// Word wrap for the hint line (wrap() in ui.ts splits mid-word).
+const words = (text: string, w: number) =>
+  text.split(' ').reduce<string[]>((rows, word) => {
+    if (rows.length && (rows.at(-1) + ' ' + word).length <= w) rows[rows.length - 1] += ' ' + word
+    else rows.push(word)
+    return rows
+  }, [])
+
+// Cells laid out as a table: each column as wide as its widest cell, sizes (column `right`) right-aligned.
+// An empty cell keeps its width with a blank separator, so the columns after it stay in line.
+export function columns(rows: string[][], right = -1) {
+  const widths = rows[0]?.map((_, i) => Math.max(...rows.map(r => r[i].length))) ?? []
+  return rows.map(r => {
+    let line = ''
+    r.forEach((cell, i) => {
+      if (!widths[i]) return // empty in every row (no branches, or one project): leave the column out
+      line += (line ? (cell ? ' · ' : '   ') : '') + (i === right ? cell.padStart(widths[i]) : cell.padEnd(widths[i]))
+    })
+    return line.trimEnd()
+  })
+}
+
+const fit = (s: string, w: number) => (s.length > w ? s.slice(0, Math.max(0, w - 1)) + '…' : s)
+
+// Sessions matching every word typed, in their title, branch or folder.
+export const matches = (rows: SessionRow[], query: string) => {
+  const q = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return rows.filter(r => q.every(word => `${r.title} ${r.branch ?? ''} ${r.project}`.toLowerCase().includes(word)))
+}
+
+// Resolves with the chosen session, or undefined on Esc / Ctrl+C (the terminal is restored then).
+export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
+  const out = process.stdout
+  let all = false // Ctrl+A: every project
+  let branchOnly = false // Ctrl+B
+  let rows = o.list(o.project)
+  let query = ''
+  let focus: 'list' | 'search' = 'list'
+  let mode: 'list' | 'rename' | 'preview' = 'list'
+  let sel = 0
+  let top = 0 // first visible session
+  let name = '' // rename input
+  let scroll = 0 // preview: rows scrolled up from the bottom
+
+  const shown = () => matches(branchOnly ? rows.filter(r => r.branch === o.branch) : rows, query)
+  const box = (text: string, color: (s: string) => string, w: number) => [
+    `  ${color(`╭${'─'.repeat(w - 2)}╮`)}`,
+    `  ${color('│')} ${text}\x1b[${w + 2}G${color('│')}`, // jump to the right border: text may hold colour codes
+    `  ${color(`╰${'─'.repeat(w - 2)}╯`)}`,
+  ]
+
+  function render() {
+    const w = (out.columns || 80) - 1 // one spare column, as in ui.ts
+    const h = out.rows || 24
+    const list = shown()
+    sel = Math.min(sel, Math.max(0, list.length - 1))
+    let cursor: [number, number] | undefined // row, column (1-based) when an input has focus
+    const screen = ['', gray('─'.repeat(w))]
+
+    if (mode === 'preview') {
+      const r = list[sel]
+      const body = o.preview(r).split('\n').flatMap(l => wrap(l, w))
+      const space = Math.max(1, h - 3)
+      scroll = Math.min(scroll, Math.max(0, body.length - space))
+      const end = body.length - scroll
+      const view = body.slice(Math.max(0, end - space), end)
+      while (view.length < space) view.unshift('')
+      const meta = [ago(r.updated, Date.now(), true), `${r.turns * 2} messages`, r.branch].filter(Boolean).join(' · ')
+      screen.splice(0, 2, ...view, gray('─'.repeat(w)), `  ${fit(meta, w - 2)}`, `  ${gray('↑/↓ to scroll · Enter to resume · Esc to go back')}`)
+    } else {
+      const bw = w - 3 // box from column 3 to the spare column
+      const overflow = (n: number, cap: number) => (n > cap ? gray(` (${sel + 1} of ${n})`) : '')
+      const footer = [
+        `Ctrl+A to ${all ? 'only show current repo' : 'show all projects'}`,
+        o.branch && `Ctrl+B to ${branchOnly ? 'show all branches' : 'only show current branch'}`,
+        'Space to preview',
+        'Ctrl+R to rename',
+        'Type to search',
+        'Enter to resume',
+        'Esc to close',
+      ]
+      const hint = words(footer.filter(Boolean).join(' · '), w - 2).map(l => `  ${gray(italic(l))}`)
+      const cap = Math.max(1, Math.floor((h - 10 - hint.length + 1) / 3)) // 3 rows per session
+      screen.push(`  ${bold('Resume session')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
+      const searching = mode === 'list' && focus === 'search'
+      screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? accent : gray, bw))
+      if (searching) cursor = [5, 7 + Math.min(query.length, bw - 6)]
+
+      if (mode === 'rename') {
+        const r = list[sel]
+        screen.push('', '  New session name', ...box(name ? fit(name, bw - 4) : gray(fit(r.title.split('\n')[0], bw - 4)), accent, bw), '', `  ${gray(italic('Enter to save · Esc to cancel'))}`)
+        cursor = [10, 5 + Math.min(name.length, bw - 4)]
+      } else {
+        screen.push(`    ${gray([!all && basename(o.project), branchOnly && o.branch].filter(Boolean).join(' · '))}`, '')
+        top = Math.min(Math.max(top, sel - cap + 1), sel)
+        // column widths from the whole list, so they don't shift while scrolling
+        const metas = columns(list.map(r => [ago(r.updated), r.branch ?? '', size(r.bytes), all ? r.project : '']), 2)
+        for (const [i, r] of list.slice(top, top + cap).entries()) {
+          const on = top + i === sel
+          const title = fit(r.title.split('\n')[0], w - 4)
+          screen.push(on ? `  ${searching ? gray('❯') : accent('❯')} ${searching ? title : accent(title)}` : `    ${title}`, `    ${gray(fit(metas[top + i], w - 4))}`, '')
+        }
+        if (!list.length) screen.push(`    ${gray(query ? 'No matching sessions' : 'No sessions yet')}`, '')
+        const more = list.length - top - cap
+        if (more > 0) screen.splice(-1, 1, `    ${gray(`↓ ${more} more`)}`, '')
+        screen.push(...hint)
+      }
+    }
+
+    const text = screen
+      .slice(0, h)
+      .map(r => `\x1b[2K${r}\x1b[0m`) // erase first: the boxes jump over cells to their right border
+      .join('\r\n')
+    out.write(`\x1b[?25l\x1b[H${text}\x1b[J${cursor ? `\x1b[${cursor[0]};${cursor[1]}H\x1b[?25h` : ''}`)
+  }
+
+  return new Promise(resolve => {
+    const keys = new PassThrough()
+    const onData = (b: Buffer) => keys.write(b)
+    const finish = (r?: SessionRow) => {
+      process.stdin.off('data', onData)
+      out.off('resize', render)
+      if (!r) {
+        out.write('\x1b[?1049l\x1b[?25h') // back to the terminal as it was
+        process.stdin.setRawMode(false)
+        process.stdin.pause()
+      }
+      resolve(r)
+    }
+
+    out.write('\x1b[?1049h') // alternate screen; the main UI stays in it after Enter
+    process.stdin.setRawMode(true)
+    process.stdin.on('data', onData)
+    emitKeypressEvents(keys)
+    out.on('resize', render)
+
+    // Key combinations as the user asked for (DECISIONS.md, UI rules): Ctrl+A, Ctrl+B, Ctrl+R here only.
+    keys.on('keypress', (str: string | undefined, key: Key = {}) => {
+      const list = shown()
+      const r = list[sel]
+      if (key.ctrl && key.name === 'c') return finish()
+
+      if (mode === 'preview') {
+        if (key.name === 'return') return finish(r)
+        if (key.name === 'escape') mode = 'list'
+        else if (key.name === 'up') scroll++
+        else if (key.name === 'down') scroll = Math.max(0, scroll - 1)
+        else return
+      } else if (mode === 'rename') {
+        if (key.name === 'return') {
+          if (name.trim()) o.rename(r.id, name.trim())
+          rows = o.list(all ? undefined : o.project)
+          mode = 'list'
+        } else if (key.name === 'escape') mode = 'list'
+        else if (key.name === 'backspace') name = name.slice(0, -1)
+        else if (str && !key.ctrl && !key.meta && str >= ' ') name += str
+        else return
+      } else if (key.name === 'return') {
+        if (r) return finish(r)
+      } else if (key.name === 'escape') {
+        if (!query) return finish()
+        query = ''
+        focus = 'list'
+      } else if (key.ctrl && key.name === 'a') {
+        all = !all
+        rows = o.list(all ? undefined : o.project)
+        sel = top = 0
+      } else if (key.ctrl && key.name === 'b' && o.branch) {
+        branchOnly = !branchOnly
+        sel = top = 0
+      } else if (key.ctrl && key.name === 'r') {
+        if (!r) return
+        mode = 'rename'
+        name = ''
+      } else if (key.name === 'up') {
+        focus = 'list'
+        sel = Math.max(0, sel - 1)
+      } else if (key.name === 'down') {
+        focus = 'list'
+        sel = Math.min(list.length - 1, sel + 1)
+      } else if (str === ' ' && (focus === 'list' || !query)) {
+        if (!r) return
+        mode = 'preview'
+        scroll = 0
+      } else if (key.name === 'backspace') {
+        query = query.slice(0, -1)
+        focus = 'search'
+        sel = top = 0
+      } else if (str && !key.ctrl && !key.meta && str >= ' ') {
+        query += str
+        focus = 'search'
+        sel = top = 0
+      } else return
+      render()
+    })
+
+    render()
+  })
+}

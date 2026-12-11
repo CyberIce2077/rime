@@ -54,3 +54,56 @@ test('search matches word forms and returns short lines with date and session ti
   assert.ok(!hitLine({ ...hit, snippet: 'a\nb' }).includes('\n')) // always one line
   assert.equal(hitLine({ ...hit, title: 'x'.repeat(50) }).split(' · ')[1], `"${'x'.repeat(39)}…"`)
 })
+
+test('turns get embedded once, newest first, and hybrid search finds by keyword or by meaning', () => {
+  const store = openStore(':memory:')
+  const v = (i: number) => Int8Array.from({ length: 384 }, (_, d) => (d === i ? 100 : 0)) // one direction per meaning
+  store.saveTurn('a', '/p', turn('the build fails with error E1234'))
+  store.saveTurn('a', '/p', turn('sign-in keeps bouncing back', 'curl -I /login'))
+  store.saveTurn('b', '/other', turn('unrelated'))
+
+  const todo = store.unembedded(10)
+  assert.deepEqual(todo.map(t => t.texts.length), [2, 3, 2]) // newest first; message, reply and each tool output
+  assert.equal(todo[1].texts[2], 'bash npm test\ncurl -I /login')
+  for (const [i, t] of todo.entries()) store.saveVectors(t.id, t.texts.map(() => v(i)), 'test')
+  store.saveVectors(todo[0].id, [v(9)], 'test') // a second writer: ignored
+  assert.deepEqual(store.unembedded(10), [])
+
+  // no shared word with turn 2, but its vector: found by meaning, shown with the start of its message
+  const [byMeaning] = store.search('redirect loop', '/p', 10, v(1))
+  assert.deepEqual([byMeaning.session, byMeaning.turn, byMeaning.snippet], ['a', 2, 'sign-in keeps bouncing back'])
+  // an exact token still wins on keywords even when the vector points elsewhere
+  assert.equal(store.search('E1234', '/p', 10, v(1))[0].turn, 1)
+  assert.deepEqual(store.search('what is it?'), []) // only common words: no keyword query, no crash
+  assert.equal(store.search('anything', '/other', 10, v(1))[0].session, 'b') // vectors stay within the project
+})
+
+test('sessions list newest first with size and branch; rename keeps the new name; old databases get the columns', () => {
+  const store = openStore(':memory:')
+  store.saveTurn('a', '/p', turn('first question', 'ab'), 'main')
+  store.saveTurn('b', '/other', turn('elsewhere'))
+  store.saveTurn('a', '/p', turn('second'), 'feature') // the branch is the one the session started on
+
+  const [a] = store.sessions('/p')
+  assert.deepEqual([a.id, a.title, a.branch, a.turns], ['a', 'first question', 'main', 2])
+  assert.equal(a.bytes, 'first question'.length + 're: first question'.length + 'npm test'.length + 2 + 'second'.length + 're: second'.length)
+  assert.deepEqual(store.sessions().map(s => s.id), ['a', 'b'])
+  store.rename('b', 'Other work')
+  assert.equal(store.sessions('/other')[0].title, 'Other work')
+})
+
+test('a database from before 0.0.5 opens and gets the new session columns', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdtempSync } = await import('node:fs')
+  const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/rime-`)}/old.db`
+  const old = new DatabaseSync(file)
+  old.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, project TEXT NOT NULL, started_at TEXT NOT NULL)')
+  old.exec("INSERT INTO sessions VALUES ('x', '/p', '2026-12-10')")
+  old.close()
+  const store = openStore(file)
+  store.saveTurn('x', '/p', turn('hi'))
+  store.rename('x', 'Named')
+  assert.equal(store.sessions('/p')[0].title, 'Named')
+  store.close()
+  openStore(file).close() // opening again: the columns exist already
+})

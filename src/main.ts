@@ -1,17 +1,20 @@
 #!/usr/bin/env node
-// Rime 0.0.4: the demo backend behind a Claude-style terminal UI, with sessions in SQLite.
-// Shows what each call would send (system + project memory + task state + last turns, capped tool output)
-// next to the full history.
+// Rime 0.0.5: the demo backend behind a Claude-style terminal UI, with sessions in SQLite and hybrid
+// search (keywords + embeddings) over them. Shows what each call would send (system + project memory +
+// task state + last turns, capped tool output) next to the full history.
 // Usage: rime                  start a new session
-//        rime --resume [id]    resume a session (the most recent one if no id)
+//        rime --resume [id]    resume a session (pick one if no id)
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { styleText } from 'node:util'
 import { assemble, cap, fullHistory, tokens, type ToolCall, type Turn } from './context.ts'
-import { demoReply } from './demo.ts'
-import { openStore } from './store.ts'
+import { demoReply, type Reply } from './demo.ts'
+import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
+import { pickSession } from './picker.ts'
+import { hitLine, openStore } from './store.ts'
 import { echo, startUI, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
@@ -20,21 +23,49 @@ import { echo, startUI, type Command } from './ui.ts'
 const project = process.cwd()
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
 
+const dim = (s: string) => styleText('dim', s)
+const count = (s: string) => s.split('\n').length
+const toolLine = (t: ToolCall) => dim(`⏺ ${t.name} ${t.input} → ${count(t.output)} lines, model sees ${count(cap(t.output))}`) + '\n'
+const transcript = (ts: Turn[]) => ts.map(t => echo(t.user) + t.tools.map(toolLine).join('') + `${t.reply}\n\n`).join('')
+
+let branch: string | undefined // the git branch, shown and filtered by in the resume picker
+try {
+  branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim()
+} catch {}
+
+// `rime --resume` without an id opens the session picker, like Claude Code (piped input: the most recent).
 const args = process.argv.slice(2)
-const resumed = args[0] === '--resume' ? store.load(project, args[1]) : undefined
+let resumeId = args[1]
+if (args[0] === '--resume' && !resumeId && process.stdin.isTTY && process.stdout.isTTY) {
+  const picked = await pickSession({
+    project,
+    branch,
+    list: p => store.sessions(p),
+    rename: store.rename,
+    preview: r => transcript(store.load(r.project, r.id)?.turns ?? []),
+  })
+  if (!picked) process.exit(0)
+  if (picked.project !== project) {
+    // Tools run in the folder Rime starts in, so a session continues in its own folder.
+    const dir = /^[\w./~-]+$/.test(picked.project) ? picked.project : `'${picked.project.replaceAll("'", `'\\''`)}'`
+    process.stdout.write('\x1b[?1049l\x1b[?25h')
+    console.log(`This session is from another folder. Resume it with:\ncd ${dir} && rime --resume ${picked.id}`)
+    process.exit(0)
+  }
+  resumeId = picked.id
+}
+const resumed = args[0] === '--resume' ? store.load(project, resumeId) : undefined
 if (args[0] === '--resume' && !resumed) {
-  console.error(args[1] ? `No session ${args[1]} for ${project}` : `No session to resume for ${project}`)
+  console.error(resumeId ? `No session ${resumeId} for ${project}` : `No session to resume for ${project}`)
   process.exit(1)
 }
 const id = resumed?.id ?? randomUUID()
+let vectors = store.vectors && hasModel()
 const turns: Turn[] = resumed?.turns ?? []
 
 let memory = store.getState(project, null) // shared by every session of this project
 let state = store.getState(project, id) // this session's task state
-const dim = (s: string) => styleText('dim', s)
 const k = (s: string) => (tokens(s) < 1000 ? `${tokens(s)}` : `${(tokens(s) / 1000).toFixed(1)}k`)
-const count = (s: string) => s.split('\n').length
-
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [{ name: '/exit', desc: 'Exit Rime', run: () => ui.close() }]
 
@@ -43,8 +74,54 @@ function meter() {
   return dim(`sends ${k(prompt)} tokens: system ${k(parts.system)} · memory ${k(parts.memory)} · state ${k(parts.state)} · last ${kept} of ${turns.length} turns ${k(parts.turns)}  |  full history ${k(fullHistory(turns))}`)
 }
 
-const showTools = (tools: ToolCall[]) => {
-  for (const t of tools) ui.write(dim(`⏺ ${t.name} ${t.input} → ${count(t.output)} lines, model sees ${count(cap(t.output))}`) + '\n')
+// Embed every turn that isn't yet: a new one right after it's saved, then old ones (backfill). Progress
+// is in the database, so whatever is left when Rime exits continues next time; the embedder exits with Rime.
+let indexing = false
+let left = 0 // turns still to embed
+async function index() {
+  if (!vectors || indexing) return
+  indexing = true
+  try {
+    for (let batch; (batch = store.unembedded(8)).length; ) {
+      left = store.unembeddedCount()
+      for (const t of batch) {
+        showStatus()
+        store.saveVectors(t.id, await embed(t.texts), MODEL)
+        left--
+      }
+    }
+  } catch {
+    // embedder failed: keyword search still works; try again after the next turn
+  } finally {
+    indexing = false
+    left = 0
+    showStatus()
+  }
+}
+
+// Under the input: when the search model downloads, loads, works and stays loaded (it exits after a minute idle).
+let model: EmbedderState = 'off'
+let downloading = false
+const showStatus = () =>
+  ui.status(
+    downloading ? 'downloading search model…'
+    : model === 'loading' ? 'loading search model…'
+    : left ? `indexing ${left} turn${left === 1 ? '' : 's'}…`
+    : model === 'ready' ? 'search model loaded'
+    : '',
+  )
+watch(s => ((model = s), showStatus()))
+
+// Demo of the coming recall tool: hybrid search over every session of every project, as short hit lines.
+async function recall(query: string): Promise<Reply> {
+  ui.status('searching…')
+  const vector = vectors ? (await embed([query], true).catch(() => []))[0] : undefined
+  showStatus()
+  const hits = store.search(query, undefined, 10, vector).map(hitLine).join('\n') || '(no matches)'
+  return {
+    tools: [{ name: 'recall', input: query, output: hits }],
+    reply: `${hits}\n\nSearched by ${vector ? 'keywords and meaning' : 'keywords only'}; a model gets these lines (~30 tokens each) and opens the turn it needs.`,
+  }
 }
 
 async function handle(line: string) {
@@ -52,8 +129,9 @@ async function handle(line: string) {
     const c = commands.find(c => c.name === line.split(' ')[0])
     return c ? c.run() : ui.write(`Unknown command ${line}. Type / to see the commands.\n\n`)
   }
-  const r = demoReply(line, memory, state)
-  showTools(r.tools)
+  const query = line.match(/^recall\b:?\s*(.+)/i)?.[1]
+  const r = query ? await recall(query) : demoReply(line, memory, state)
+  ui.write(r.tools.map(toolLine).join(''))
   if (r.memory !== undefined) store.setState(project, null, (memory = r.memory))
   if (r.state !== undefined) store.setState(project, id, (state = r.state))
   for (const word of r.reply.split(/(?<= )/)) {
@@ -62,7 +140,8 @@ async function handle(line: string) {
   }
   const turn = { user: line, tools: r.tools, reply: r.reply }
   turns.push(turn)
-  store.saveTurn(id, project, turn)
+  store.saveTurn(id, project, turn, branch)
+  void index()
   ui.write(`\n${meter()}\n\n`)
 }
 
@@ -70,10 +149,18 @@ async function handle(line: string) {
 const farewell = () => (turns.length ? `\nResume this session with:\nrime --resume ${id}\n` : '')
 
 const ui = startUI(commands, handle, farewell)
-ui.write(`rime 0.0.4 · demo backend, no model connected\n\n`)
-for (const t of turns) {
-  ui.write(echo(t.user))
-  showTools(t.tools)
-  ui.write(`${t.reply}\n\n`)
+// First run (or the model was deleted): fetch it in the background; search is keywords only until it lands.
+// Offline or failed: try again next start.
+downloading = store.vectors && !vectors
+if (downloading) {
+  showStatus()
+  download()
+    .then(() => (vectors = true))
+    .catch(() => {})
+    .finally(() => ((downloading = false), showStatus(), void index()))
 }
+const search = vectors ? 'search: keywords + meaning' : downloading ? 'search: keywords only, downloading the embedding model (37MB)' : 'search: keywords only'
+ui.write(`rime 0.0.5 · demo backend, no model connected · ${search}\n\n`)
+ui.write(transcript(turns))
 if (turns.length) ui.write(`${meter()}\n\n`)
+void index()

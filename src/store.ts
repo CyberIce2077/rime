@@ -4,17 +4,30 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { getLoadablePath } from 'sqlite-vec'
 import type { Turn } from './context.ts'
 
 export type Session = { id: string; turns: Turn[] }
+type ToolRow = Turn['tools'][number]
+export type SessionRow = { id: string; project: string; branch: string | null; title: string; updated: string; turns: number; bytes: number }
 export type Hit = { project: string; session: string; turn: number; date: string; title: string; snippet: string }
 
 // One short line per hit (~30 tokens), what the model reads when choosing which turn to open.
 export const hitLine = (h: Hit) => `${h.date} · "${h.title.length > 40 ? h.title.slice(0, 39) + '…' : h.title}" · turn ${h.turn} · ${h.snippet.replace(/\s+/g, ' ')}`
 
+// Common words left out of keyword queries (they match nearly everything).
+const STOP = new Set('a an the and or of to in on for with is are was were be been it this that what which when where who why how did do does we i you our my me us at by from as about into than then so if not no can could should would will just'.split(' '))
+
 export function openStore(file: string) {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true })
-  const db = new DatabaseSync(file)
+  const db = new DatabaseSync(file, { allowExtension: true })
+  // sqlite-vec has no build for some platforms (Windows arm64); search is then keyword only.
+  let vectors = true
+  try {
+    db.loadExtension(getLoadablePath())
+  } catch {
+    vectors = false
+  }
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000; -- wait up to 5 s for another writer (Rails' default too)
@@ -32,7 +45,18 @@ export function openStore(file: string) {
     -- current, the older ones are its history.
     CREATE TABLE IF NOT EXISTS state (
       id INTEGER PRIMARY KEY, project TEXT NOT NULL, session_id TEXT, text TEXT NOT NULL, created_at TEXT NOT NULL);
+    -- Embedded pieces of a turn (message, reply, each tool output); its id is the row id in vectors.
+    -- A turn without pieces is still to be embedded, so backfill resumes where it stopped.
+    CREATE TABLE IF NOT EXISTS pieces (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id), model TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS pieces_turn ON pieces(turn_id);
   `)
+  // Added in 0.0.5 for the resume picker; ALTER for databases made before (fails harmlessly once done).
+  for (const column of ['name TEXT', 'branch TEXT']) {
+    try {
+      db.exec(`ALTER TABLE sessions ADD COLUMN ${column}`)
+    } catch {}
+  }
+  if (vectors) db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS vectors USING vec0(project TEXT PARTITION KEY, embedding int8[384] distance_metric=cosine)')
 
   // session null = the project's memory; a session id = that session's task state.
   const setState = (project: string, session: string | null, text: string) =>
@@ -45,11 +69,12 @@ export function openStore(file: string) {
     )?.text ?? ''
 
   // Save one turn; the session row is created with its first turn, so empty sessions leave nothing behind.
-  function saveTurn(sessionId: string, project: string, turn: Turn) {
+  // branch: the git branch the session started on, shown by the resume picker.
+  function saveTurn(sessionId: string, project: string, turn: Turn, branch?: string) {
     const now = new Date().toISOString()
     db.exec('BEGIN')
     try {
-      db.prepare('INSERT OR IGNORE INTO sessions VALUES (?, ?, ?)').run(sessionId, project, now)
+      db.prepare('INSERT OR IGNORE INTO sessions (id, project, started_at, branch) VALUES (?, ?, ?, ?)').run(sessionId, project, now, branch ?? null)
       const n = (db.prepare('SELECT count(*) AS c FROM turns WHERE session_id = ?').get(sessionId) as { c: number }).c + 1
       const turnId = db
         .prepare('INSERT INTO turns (session_id, n, user, reply, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -87,19 +112,103 @@ export function openStore(file: string) {
     }
   }
 
-  // Full-text search over messages, replies and tool output, best match first. Basis for the recall tool.
-  // Each hit carries its date and session title (the session's first message) so a model can pick cheaply.
-  function search(query: string, project?: string, limit = 10) {
+  // Sessions for the resume picker, most recently used first: the name it was given (or its first
+  // message), its branch, when it was last used, its turns and its size in bytes.
+  // ponytail: sums every session's text on each call; keep a running size column if this gets slow
+  function sessions(project?: string) {
     return db
       .prepare(
-        `SELECT s.project, t.session_id AS session, t.n AS turn, substr(t.created_at, 1, 10) AS date,
-                (SELECT user FROM turns WHERE session_id = t.session_id AND n = 1) AS title,
-                snippet(search, 0, '[', ']', '…', 12) AS snippet
-         FROM search JOIN turns t ON t.id = search.turn_id JOIN sessions s ON s.id = t.session_id
-         WHERE search MATCH ? AND (? IS NULL OR s.project = ?) ORDER BY rank LIMIT ?`,
+        `SELECT s.id, s.project, s.branch, coalesce(s.name, (SELECT user FROM turns WHERE session_id = s.id AND n = 1)) AS title,
+                max(t.created_at) AS updated, count(*) AS turns,
+                sum(length(CAST(t.user AS BLOB)) + length(CAST(t.reply AS BLOB)) +
+                    coalesce((SELECT sum(length(CAST(input AS BLOB)) + length(CAST(output AS BLOB))) FROM tool_calls WHERE turn_id = t.id), 0)) AS bytes
+         FROM sessions s JOIN turns t ON t.session_id = s.id
+         WHERE ? IS NULL OR s.project = ? GROUP BY s.id ORDER BY max(t.id) DESC`,
       )
-      .all(query, project ?? null, project ?? null, limit) as Hit[]
+      .all(project ?? null, project ?? null)
+      .map(r => ({ ...r })) as SessionRow[]
   }
 
-  return { saveTurn, load, search, setState, getState, close: () => db.close() }
+  const rename = (id: string, name: string) => void db.prepare('UPDATE sessions SET name = ? WHERE id = ?').run(name, id)
+
+  // Turns not embedded yet, newest first (a new turn before the backfill), as the texts to embed.
+  function unembedded(limit: number) {
+    const turns = db.prepare(`SELECT id, user, reply FROM turns t WHERE NOT EXISTS (SELECT 1 FROM pieces WHERE turn_id = t.id) ORDER BY id DESC LIMIT ?`).all(limit) as {
+      id: number
+      user: string
+      reply: string
+    }[]
+    const calls = db.prepare('SELECT name, input, output FROM tool_calls WHERE turn_id = ? ORDER BY id')
+    return turns.map(t => ({
+      id: t.id,
+      texts: [t.user, t.reply, ...(calls.all(t.id) as ToolRow[]).map(c => `${c.name} ${c.input}\n${c.output}`)].filter(x => x.trim()),
+    }))
+  }
+
+  // How many turns are still to embed (shown under the input while indexing).
+  const unembeddedCount = () => (db.prepare('SELECT count(*) AS c FROM turns t WHERE NOT EXISTS (SELECT 1 FROM pieces WHERE turn_id = t.id)').get() as { c: number }).c
+
+  // One vector per text of unembedded(); skipped if another Rime process got there first.
+  function saveVectors(turnId: number, vecs: Int8Array[], model: string) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const { project } = db.prepare('SELECT s.project FROM turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = ?').get(turnId) as { project: string }
+      if (!db.prepare('SELECT 1 FROM pieces WHERE turn_id = ?').get(turnId)) {
+        const piece = db.prepare('INSERT INTO pieces (turn_id, model) VALUES (?, ?)')
+        const vec = db.prepare('INSERT INTO vectors (rowid, project, embedding) VALUES (?, ?, vec_int8(?))')
+        for (const v of vecs) vec.run(BigInt(piece.run(turnId, model).lastInsertRowid), project, v)
+      }
+      db.exec('COMMIT')
+    } catch (e) {
+      db.exec('ROLLBACK')
+      throw e
+    }
+  }
+
+  // Hybrid search over messages, replies and tool output, best match first. Basis for the recall tool.
+  // Keywords (FTS5: exact tokens like error codes and paths) and, given the query's vector, meaning
+  // (sqlite-vec: other wordings), merged by weighted reciprocal rank fusion: Σ w / (60 + rank), vectors
+  // ×3, which the embedding tests found best (DECISIONS.md). Each hit carries its date and session title
+  // (the session's first message) so a model can pick cheaply.
+  function search(query: string, project?: string, limit = 10, vector?: Int8Array) {
+    const words = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].filter(w => w.length > 1 && !STOP.has(w))
+    const keyword = words.length
+      ? (db
+          .prepare(
+            `SELECT search.turn_id AS id, snippet(search, 0, '[', ']', '…', 12) AS snippet
+             FROM search JOIN turns t ON t.id = search.turn_id JOIN sessions s ON s.id = t.session_id
+             WHERE search MATCH ? AND (? IS NULL OR s.project = ?) ORDER BY rank LIMIT 50`,
+          )
+          .all(words.map(w => `"${w}"`).join(' OR '), project ?? null, project ?? null) as { id: number; snippet: string }[])
+      : []
+    const meaning =
+      vector && vectors
+        ? (db
+            .prepare(
+              `SELECT p.turn_id AS id FROM vectors v JOIN pieces p ON p.id = v.rowid
+               WHERE v.embedding MATCH vec_int8(?) AND k = 50 ${project ? 'AND v.project = ?' : ''} ORDER BY v.distance`,
+            )
+            .all(...(project ? [vector, project] : [vector])) as { id: number }[])
+        : []
+    const score = new Map<number, number>()
+    const add = (ids: number[], w: number) => [...new Set(ids)].forEach((id, i) => score.set(id, (score.get(id) ?? 0) + w / (61 + i)))
+    add(keyword.map(r => r.id), 1)
+    add(meaning.map(r => r.id), 3)
+    const snippets = new Map(keyword.map(r => [r.id, r.snippet]))
+    const hit = db.prepare(
+      `SELECT s.project, t.session_id AS session, t.n AS turn, substr(t.created_at, 1, 10) AS date, t.user,
+              (SELECT user FROM turns WHERE session_id = t.session_id AND n = 1) AS title
+       FROM turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = ?`,
+    )
+    return [...score.keys()]
+      .sort((a, b) => score.get(b)! - score.get(a)!)
+      .slice(0, limit)
+      .map(id => {
+        const { user, ...h } = hit.get(id) as Omit<Hit, 'snippet'> & { user: string }
+        // a hit found by meaning alone has no keyword snippet: show the start of its message instead
+        return { ...h, snippet: snippets.get(id) ?? (user.length > 80 ? user.slice(0, 79) + '…' : user) }
+      })
+  }
+
+  return { saveTurn, load, sessions, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
 }
