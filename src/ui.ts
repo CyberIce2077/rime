@@ -14,10 +14,11 @@ const colors = process.stdout.hasColors?.(256) ?? false
 const fg = (n: number) => (s: string) => (colors ? `\x1b[38;5;${n}m${s}\x1b[39m` : s)
 export const orange = fg(208)
 export const orangeDim = fg(94)
-// A filled badge: bold black text on a colour, like the panels' state fills.
-const fill = (n: number) => (s: string) => (colors ? `\x1b[48;5;${n};30;1m${s}\x1b[22;39;49m` : s)
-export const onOrange = fill(208)
+// A filled badge: bold text (black unless given) on a colour, like the panels' state fills.
+const fill = (n: number, text = '30') => (s: string) => (colors ? `\x1b[48;5;${n};${text};1m${s}\x1b[22;39;49m` : s)
 export const onBlue = fill(74)
+export const onRed = fill(160) // EVA-02 red: the logo
+export const eye = fill(160, '38;5;78') // green on red: EVA-02's eyes in the logo
 
 // A meter like the panels' progress bar: orange cells for the fraction, dim orange for the rest.
 export const bar = (fraction: number, n = 8) => {

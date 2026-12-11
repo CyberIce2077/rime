@@ -4,7 +4,7 @@ A coding CLI that never runs out of context.
 
 The harness owns memory; the model is stateless. Every call is assembled fresh from a small system prompt, a state file (goal, plan, decisions, done/todo), the last few turns, and later, snippets retrieved from the full history. Tool output is capped before the model sees it. The full history stays on disk and is never sent back whole.
 
-## 0.0.8: prototype
+## 0.0.9: prototype
 
 A demo backend with canned replies; no model is called. It shows the context assembly working: what each call sends stays small while the full history grows.
 

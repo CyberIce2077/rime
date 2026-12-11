@@ -15,12 +15,12 @@ import { demoReply, type Reply } from './demo.ts'
 import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
 import { pickSession } from './picker.ts'
 import { hitLine, openStore } from './store.ts'
-import { bar, echo, onOrange, orange, startUI, type Command } from './ui.ts'
+import { bar, echo, eye, onRed, orange, startUI, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.8'
+const VERSION = '0.0.9'
 const project = process.cwd()
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
 
@@ -169,15 +169,18 @@ if (downloading) {
     .catch(() => {})
     .finally(() => ((downloading = false), showStatus(), void index()))
 }
-const search = vectors ? 'search: keywords + meaning' : downloading ? 'search: keywords only, downloading the embedding model (37MB)' : 'search: keywords only'
-// Header in Claude Code's place and shape: a 3-row badge (霧氷, "rime ice"), name + version, backend, folder.
+// Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
+// chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
+// (The download shows in the hint line, so search here is what works right now.)
 const home = homedir()
 const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project
+const telemetry = (pairs: [string, string][]) => pairs.map(([key, value]) => orange(`${key}:`) + dim(value)).join('  ')
+const stripes = orange('╱'.repeat(8))
 ui.write(
   [
-    ` ${orange('▄▄▄▄▄▄')}  ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onOrange(' 霧氷 ')}  ${dim(`demo backend, no model connected · ${search}`)}`,
-    ` ${orange('▀▀▀▀▀▀')}  ${dim(folder)}`,
+    ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'DEMO'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', id.slice(0, 8)]])}`,
+    ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
   ].join('\n') + '\n\n',
 )
 ui.write(transcript(turns))
