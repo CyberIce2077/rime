@@ -1,0 +1,22 @@
+{
+  "name": "rime",
+  "version": "0.0.1",
+  "description": "A coding CLI that never runs out of context.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "rime": "src/main.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test src/*.test.ts",
+    "check": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
