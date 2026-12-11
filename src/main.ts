@@ -15,12 +15,12 @@ import { demoReply, type Reply } from './demo.ts'
 import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
 import { pickSession } from './picker.ts'
 import { hitLine, openStore } from './store.ts'
-import { echo, onOrange, orange, startUI, type Command } from './ui.ts'
+import { bar, echo, onOrange, orange, startUI, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.7'
+const VERSION = '0.0.8'
 const project = process.cwd()
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
 
@@ -73,6 +73,14 @@ const commands: Command[] = [{ name: '/exit', desc: 'Exit Rime', run: () => ui.c
 function meter() {
   const { prompt, parts, kept } = assemble(memory, state, turns)
   return dim(`sends ${k(prompt)} tokens: system ${k(parts.system)} · memory ${k(parts.memory)} · state ${k(parts.state)} · last ${kept} of ${turns.length} turns ${k(parts.turns)}  |  full history ${k(fullHistory(turns))}`)
+}
+
+// Right-aligned above the input: what the next call sends against the full history.
+function showContext() {
+  if (!turns.length) return
+  const sent = assemble(memory, state, turns).prompt
+  const full = fullHistory(turns)
+  ui.corner(`${dim('CONTEXT')} ${bar(tokens(sent) / tokens(full))} ${dim(`${k(sent)} / ${k(full)}`)}`)
 }
 
 // Embed every turn that isn't yet: a new one right after it's saved, then old ones (backfill). Progress
@@ -144,6 +152,7 @@ async function handle(line: string) {
   store.saveTurn(id, project, turn, branch)
   void index()
   ui.write(`\n${meter()}\n\n`)
+  showContext()
 }
 
 // Like Claude Code: after exiting, say how to come back to this conversation.
@@ -173,4 +182,5 @@ ui.write(
 )
 ui.write(transcript(turns))
 if (turns.length) ui.write(`${meter()}\n\n`)
+showContext()
 void index()

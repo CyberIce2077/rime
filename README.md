@@ -4,11 +4,13 @@ A coding CLI that never runs out of context.
 
 The harness owns memory; the model is stateless. Every call is assembled fresh from a small system prompt, a state file (goal, plan, decisions, done/todo), the last few turns, and later, snippets retrieved from the full history. Tool output is capped before the model sees it. The full history stays on disk and is never sent back whole.
 
-## 0.0.7: prototype
+## 0.0.8: prototype
 
 A demo backend with canned replies; no model is called. It shows the context assembly working: what each call sends stays small while the full history grows.
 
 Full screen like Claude Code: the conversation on top, the input pinned to the bottom, the mouse wheel scrolls the conversation. `/` opens the command menu above the input (↑/↓ to pick, Tab to complete, Enter to run, Esc to clear). The only command is `/exit`. Exiting brings the terminal back exactly as it was.
+
+Orange on black. The line under the input starts with Rime's state (`待機` standby, `審議中` while responding); right-aligned above the input, the context meter shows what the next call sends against the full history.
 
 A project is the folder you start `rime` in, like Claude Code. Everything goes into one SQLite database, `~/.rime/rime.db`: the conversations (saved after each reply, full-text search across sessions and projects), the project memory (decisions and facts every session in the folder sees) and each session's task state (goal, plan, done, todo), with every update kept as history. Nothing lands in the project's repo. On exit Rime prints how to resume.
 

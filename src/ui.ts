@@ -17,6 +17,13 @@ export const orangeDim = fg(94)
 // A filled badge: bold black text on a colour, like the panels' state fills.
 const fill = (n: number) => (s: string) => (colors ? `\x1b[48;5;${n};30;1m${s}\x1b[22;39;49m` : s)
 export const onOrange = fill(208)
+export const onBlue = fill(74)
+
+// A meter like the panels' progress bar: orange cells for the fraction, dim orange for the rest.
+export const bar = (fraction: number, n = 8) => {
+  const on = Math.round(Math.min(1, Math.max(0, fraction)) * n)
+  return orange('▰'.repeat(on)) + orangeDim('▱'.repeat(n - on))
+}
 
 const MOUSE = /\x1b\[<(\d+);\d+;\d+[Mm]/g // SGR mouse report; button 64 = wheel up, 65 = wheel down
 const WHEEL = 1 // rows per wheel event; terminals already send one event per line scrolled
@@ -78,7 +85,7 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       for await (const line of createInterface({ input: process.stdin })) if (line.trim()) await onSubmit(line.trim())
       process.exit(0) // input ended: exit now, not when the embedder child goes idle
     })()
-    return { write: (text: string) => void out.write(text), status: (_: string) => {}, close: () => process.exit(0) }
+    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, close: () => process.exit(0) }
   }
 
   const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
@@ -90,6 +97,7 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   let busy = false
   let status = '' // what runs in the background (the search model), after the hint
   let statusTimer: NodeJS.Timeout | undefined
+  let corner = '' // right-aligned above the input, where Claude Code shows the effort (the context meter)
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
@@ -108,8 +116,11 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       return i === selected ? orange(name + desc) : name + styleText('dim', desc)
     })
     const rule = orangeDim('─'.repeat(w))
+    if (corner) live.push(' '.repeat(Math.max(0, w - cells(corner))) + corner)
     const inputTop = live.length + 1
-    live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, styleText('dim', `  ${busy ? 'responding…' : '/ for commands'}${status ? ` · ${status}` : ''}`))
+    // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
+    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('dim', 'responding…')}` : `${orangeDim(' 待機 ')} ${styleText('dim', 'standby · / for commands')}`
+    live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, ` ${state}${status ? styleText('dim', ` · ${status}`) : ''}`)
 
     const body = [...lines, ...(pending ? [pending] : [])].flatMap(l => wrap(l, w))
     const space = Math.max(0, h - live.length)
@@ -218,5 +229,6 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   }
 
   render()
-  return { write, status: setStatus, close }
+  const setCorner = (text: string) => ((corner = text), render())
+  return { write, status: setStatus, corner: setCorner, close }
 }

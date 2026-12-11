@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cells, suggest, wrap, type Command } from './ui.ts'
+import { bar, cells, suggest, wrap, type Command } from './ui.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
   assert.deepEqual(wrap('abcdefg', 3), ['abc', 'def', 'g'])
@@ -24,4 +24,10 @@ test('"/" suggests commands by prefix, only while typing a single /word', () => 
   assert.deepEqual(names('/nope'), [])
   assert.deepEqual(names('/state x'), [])
   assert.deepEqual(names('hello /st'), [])
+})
+
+test('bar fills its share of cells, clamped to 0–1', () => {
+  assert.equal(bar(0.25), '▰▰▱▱▱▱▱▱') // plain: tests don't run in a colour terminal
+  assert.equal(bar(2, 4), '▰▰▰▰')
+  assert.equal(bar(-1, 3), '▱▱▱')
 })
