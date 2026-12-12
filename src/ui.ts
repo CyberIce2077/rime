@@ -1,13 +1,18 @@
 // Full-screen terminal UI like Claude Code's: the alternate screen (so exiting restores the terminal
 // exactly as it was), the conversation on top, the input pinned to the bottom, the mouse wheel scrolling
 // the conversation, mouse selection that copies on release, and "/" opening a command menu above the input.
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createInterface, emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
-import { stripVTControlCharacters, styleText } from 'node:util'
+import { promisify, stripVTControlCharacters, styleText } from 'node:util'
+import type { Activity } from './claude.ts'
+import type { Image } from './context.ts'
 
 export type Command = { name: string; desc: string; run: () => void | Promise<void> }
-type Key = { name?: string; ctrl?: boolean; meta?: boolean }
+type Key = { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean }
 
 // Palette (docs/DESIGN.md): orange for structure and what's selected, dim orange for rules, colour fills
 // for states. 256-colour codes work in every terminal; plain text with NO_COLOR or without a colour terminal.
@@ -24,6 +29,8 @@ export const eva02 = fg(160) // EVA-02 red as text: the sync rate, the response 
 const fill = (n: number, text = '30') => (s: string) => (colors ? `\x1b[48;5;${n};${text};1m${s}\x1b[22;39;49m` : s)
 export const onBlue = fill(74)
 export const alert = fill(196, '38;5;231') // white on red: the 警告 (warning) badge on errors
+export const onGreen = fill(78) // 承認 (approved)
+export const onError = fill(196) // 否決 (denied)
 
 // KEY:VALUE readouts like the panels' CODE:263 / FILE:MAGI_SYS: orange keys, dim values, two spaces apart.
 export const telemetry = (pairs: [string, string | number][]) => pairs.map(([key, value]) => orange(`${key}:`) + styleText('dim', `${value}`)).join('  ')
@@ -195,16 +202,217 @@ function copy(text: string) {
   process.stdout.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`)
 }
 
+// macOS: does the clipboard hold an image? (Checked every 2 s for the hint above the input.)
+// ponytail: macOS only (osascript); xclip / PowerShell when Rime runs elsewhere
+const hasClipboardImage = () =>
+  new Promise<boolean>(done =>
+    process.platform !== 'darwin' ? done(false) : execFile('osascript', ['-e', 'clipboard info'], { timeout: 2000 }, (err, out) => done(!err && /«class (PNGf|TIFF)»/.test(out))),
+  )
+
+// The clipboard's image as PNG, scaled down to 1568 px on its long side (larger only costs tokens).
+async function clipboardImage(): Promise<Image | undefined> {
+  if (process.platform !== 'darwin') return
+  const run = promisify(execFile)
+  const file = join(tmpdir(), `rime-clipboard-${process.pid}.png`)
+  try {
+    await run('osascript', ['-e', `set f to open for access POSIX file "${file}" with write permission`, '-e', 'set eof f to 0', '-e', 'write (the clipboard as «class PNGf») to f', '-e', 'close access f'])
+    const { stdout } = await run('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file])
+    if (Math.max(...[...stdout.matchAll(/pixel\w+: (\d+)/g)].map(m => +m[1])) > 1568) await run('sips', ['-Z', '1568', file])
+    return { data: readFileSync(file).toString('base64'), media: 'image/png' }
+  } catch {
+    return undefined
+  } finally {
+    rmSync(file, { force: true })
+  }
+}
+
+// The clipboard's text (macOS: pbpaste).
+const clipboardText = () =>
+  new Promise<string>(done => (process.platform !== 'darwin' ? done('') : execFile('pbpaste', { timeout: 2000 }, (err, out) => done(err ? '' : out))))
+
 // Typed input to the keypress parser. A lone Esc byte is the Esc key (terminals send sequences like the
 // arrows in one read), so it's emitted now: readline would wait 500 ms for a sequence that never comes.
 export const feed = (keys: PassThrough, s: string) =>
   s === '\x1b' ? void keys.emit('keypress', s, { name: 'escape', sequence: s }) : void keys.write(s)
 
+// Bracketed paste: the terminal wraps pasted text in these, so a pasted newline doesn't send the message.
+const PASTE_START = '\x1b[200~'
+const PASTE_END = '\x1b[201~'
+// A long paste shows in the input as one placeholder, like Claude Code's; the full text is sent.
+const PILL = /\[Pasted text #(\d+)(?: \+\d+ lines)?\]/g
+const PILL_END = /\[(?:Pasted text #\d+(?: \+\d+ lines)?|Image #\d+)\]$/ // any placeholder, right before the cursor
+export const pill = (n: number, text: string) => {
+  const extra = text.split('\n').length - 1
+  return extra || text.length > 800 ? `[Pasted text #${n}${extra ? ` +${extra} lines` : ''}]` : undefined
+}
+export const expand = (line: string, pastes: Map<number, string>) => line.replace(PILL, (m, n: string) => pastes.get(+n) ?? m)
+
+// Where Alt+Backspace deletes back to: the word (and the spaces after it) before the cursor, or a whole
+// paste placeholder.
+export function wordStart(text: string, cursor: number) {
+  const before = text.slice(0, cursor)
+  const p = before.match(PILL_END)
+  return p ? cursor - p[0].length : before.replace(/\S*\s*$/, '').length
+}
+
+// The input box's rows: the first line after the prompt, later lines (Shift+Enter) indented under it, each
+// wrapped at w cells.
+export const boxRows = (text: string, w: number, prompt = '❯') => text.split('\n').flatMap((l, i) => wrap(`${i ? ' ' : prompt} ${l}`, w))
+
+// The part of the input under a mouse selection, as [from, to) in the text. Points are rows of the input box
+// (0 = its first row) and cells, the input drawn like boxRows() draws it.
+export function inputSpan(text: string, w: number, a: Point, b: Point): [number, number] {
+  ;[a, b] = ordered(a, b)
+  const at = (p: Point, end: boolean) => {
+    let row = 0
+    let i = 0 // index in text
+    for (const line of text.split('\n')) {
+      let visible = 2 // after "❯ " or the indent
+      if (row === p.row && p.col < visible) return i // on the prompt: the line's start
+      for (const ch of line) {
+        const n = width1(ch)
+        if (visible + n > w) {
+          if (row === p.row) return i // past the end of p's row
+          row++
+          visible = 0
+        }
+        if (row === p.row && p.col < visible + n) return end ? i + ch.length : i
+        visible += n
+        i += ch.length
+      }
+      if (row === p.row) return i // past the end of the line
+      row++
+      i++ // the newline
+    }
+    return text.length
+  }
+  return [at(a, false), at(b, true)]
+}
+
+// The cursor one line up (-1) or down (1) in multi-line input, at the same column or the line's end;
+// undefined on the first (last) line, where ↑ (↓) steps through the history instead.
+export function lineMove(text: string, cursor: number, dir: -1 | 1) {
+  const start = text.lastIndexOf('\n', cursor - 1) + 1
+  const col = cursor - start
+  if (dir < 0) {
+    if (!start) return
+    const prev = start >= 2 ? text.lastIndexOf('\n', start - 2) + 1 : 0
+    return Math.min(prev + col, start - 1)
+  }
+  const end = text.indexOf('\n', cursor)
+  if (end < 0) return
+  const next = text.indexOf('\n', end + 1)
+  return Math.min(end + 1 + col, next < 0 ? text.length : next)
+}
+
+// Steps while Claude works (design C+B 1, 2026-12-12): each thinking block and each tool run is a step,
+// numbered in formal numerals (第壱段 = step 1). The live step is a block at the end of the conversation (a
+// blue spinner, the step in kanji + English, its thinking under it); a finished step becomes one dim row.
+const TOOL_KANJI: Record<string, string> = { read: '解析', recall: '検索', write: '書込', edit: '書込', bash: '実行', update_state: '記録', update_memory: '記録' }
+export const kanjiFor = (tool: string) => TOOL_KANJI[tool] ?? '実行'
+const step = (n: number) => `第${numeral(n)}段`
+const SPIN = ['◢', '◣', '◤', '◥']
+// "2.1 s", "1m 05s"
+export const took = (ms: number) => (ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60_000)}m ${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}s`)
+
+// The first n cells of plain text, with … when cut.
+export function clip(text: string, n: number) {
+  if (cells(text) <= n) return text
+  let out = ''
+  for (const ch of text) {
+    if (cells(out) + width1(ch) > n - 1) break
+    out += ch
+  }
+  return n > 0 ? out + '…' : ''
+}
+
+// Text in rows of at most w cells, broken between words (a word longer than a row is cut).
+export function wordWrap(text: string, w: number) {
+  const rows: string[] = []
+  let row = ''
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const next = row ? `${row} ${word}` : word
+    if (cells(next) <= w) row = next
+    else (row && rows.push(row)), rows.push(...wrap(word, w).slice(0, -1)), (row = wrap(word, w).at(-1)!)
+  }
+  return row ? [...rows, row] : rows
+}
+
+// A thinking summary's first line, without markdown: what a finished thinking step's row says.
+export const headline = (thought: string) => thought.split('\n').map(l => l.replace(/\*\*|^[#>*\-\s]+/g, '').trim()).find(Boolean) ?? ''
+
+// A finished step: green ✓ (red ✗ when it failed), its number, kanji, what it did, and on the right how long.
+export function stepRow(n: number, kanji: string, text: string, ms: number, w: number, failed = false) {
+  const time = took(ms)
+  const head = `${failed ? red('✗') : green('✓')} ${orangeDim(step(n))} ${styleText('dim', kanji)} `
+  const body = styleText('dim', clip(text, w - cells(head) - cells(time) - 2))
+  return head + body + ' '.repeat(Math.max(1, w - cells(head) - cells(body) - cells(time))) + styleText('dim', time)
+}
+
+// The live step: spinner, number, what it's doing (kanji + 中 = "in progress") with its clock and the output
+// so far, then up to 3 rows of its thinking. Nothing while the reply streams (the text shows itself).
+export function workBlock(a: Activity | undefined, n: number, w: number, now = Date.now()) {
+  const dim = (s: string) => styleText('dim', s)
+  const spin = blue(SPIN[Math.floor(now / 100) % 4])
+  const k = (x: number) => (x < 1000 ? `${x}` : `${(x / 1000).toFixed(1)}k`)
+  if (!a) return [`${spin} ${orange('接続中')} ${styleText('bold', 'CONNECTING')}`]
+  if (a.phase === 'writing') return []
+  const meta = dim(`${clock(now - a.since)} · ${k(a.out)} tokens`)
+  const [kanji, label] = a.phase === 'thinking' ? ['思考', 'THINKING'] : [kanjiFor(a.tool ?? ''), (a.tool ?? 'tool').toUpperCase()]
+  const head = `${spin} ${orange(step(n))} ${orange(kanji + '中')} ${styleText('bold', label)}`
+  const detail = a.phase === 'running' && a.detail ? ' ' + clip(a.detail, w - cells(head) - cells(meta) - 3) : ''
+  const rows = [`${head}${detail}  ${meta}`]
+  if (a.phase === 'thinking' && a.thought) {
+    const text = a.thought.split('\n').map(l => l.replace(/\*\*/g, '').trim()).filter(Boolean)
+    rows.push(...text.flatMap(l => wordWrap(l, w - 2)).slice(-3).map(r => dim(`  ${r}`)))
+  }
+  return rows
+}
+
+// The top rule's label while scrolled up (design D, 2026-12-12): 最下部 (the very bottom), and while new rows
+// arrive below the view a blue 受信 (receiving) badge counting them.
+export function jumpLabel(unseen: number) {
+  const back = `${styleText('bold', 'JUMP TO BOTTOM')} ${styleText('dim', '(CLICK) ↓')}`
+  return unseen ? `${onBlue(' 受信 ')} ${blue(`${unseen} NEW LINE${unseen === 1 ? '' : 'S'}`)} ${back}` : `${orange('最下部')} ${back}`
+}
+
+// Claude's markdown, styled (design M4, 2026-12-12): **bold** bold, `code` on a dark grey chip, headings as a
+// panel title (dim orange ▍ + bold caps), code blocks behind a dim orange gutter in light grey; the ``` fences
+// themselves are hidden. Line by line, because replies stream: line() styles a finished line (null = hide it)
+// and keeps track of code blocks; peek() styles the line still streaming without changing that.
+export function markdown() {
+  let block = false
+  const chip = (s: string) => (colors ? `\x1b[48;5;236m ${s} \x1b[49m` : `\`${s}\``)
+  const grey = (s: string) => (colors ? `\x1b[38;5;250m${s}\x1b[39m` : s)
+  const inline = (s: string) => s.replace(/`([^`]+)`/g, (_, c: string) => chip(c)).replace(/\*\*(.+?)\*\*/g, (_, b: string) => styleText('bold', b))
+  const style = (raw: string) => {
+    if (block) return `  ${orangeDim('│')} ${grey(raw)}`
+    const h = raw.match(/^#{1,6}\s+(.*)/)
+    return h ? `${orangeDim('▍')}${styleText('bold', h[1].toUpperCase())}` : inline(raw)
+  }
+  const fence = (raw: string) => /^\s*```/.test(raw)
+  return {
+    line: (raw: string) => (fence(raw) ? ((block = !block), null) : style(raw)),
+    peek: (raw: string) => (fence(raw) ? '' : style(raw)),
+  }
+}
+
+// A whole reply, styled (resumed sessions, the picker's preview).
+export const renderMarkdown = (text: string) => {
+  const md = markdown()
+  return text.split('\n').flatMap(l => md.line(l) ?? []).join('\n')
+}
+
+// The input's top rule, left end, while ↑/↓ step through earlier messages (design H3, 2026-12-12): 履歴 (rireki,
+// history), where you are, and the keys that move it.
+export const historyLabel = (at: number, of: number) => `${orange('履歴')} ${styleText('bold', 'HISTORY')} ${styleText('dim', `${at}/${of} (↑↓)`)}`
+
 // How a sent message shows in the conversation.
 export const echo = (line: string) => `${orange('❯')} ${line}\n\n` // the same prompt as the input
 
 // `farewell` is printed in the restored terminal on exit (e.g. how to resume the session).
-export function startUI(commands: Command[], onSubmit: (line: string) => Promise<void>, farewell: () => string) {
+// `interrupt` runs when Esc is pressed while a reply is running; `history` holds earlier messages, oldest first.
+export function startUI(commands: Command[], onSubmit: (line: string, images: Image[]) => Promise<void>, farewell: () => string, interrupt = () => {}, history: string[] = []) {
   const out = process.stdout
   const tty = process.stdin.isTTY && out.isTTY
   if (!tty) {
@@ -213,22 +421,33 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     const printOnce = (text: string) => void (printed || ((printed = true), out.write(text)))
     process.on('exit', () => out.write(farewell()))
     ;(async () => {
-      for await (const line of createInterface({ input: process.stdin })) if (line.trim()) await onSubmit(line.trim())
+      for await (const line of createInterface({ input: process.stdin })) if (line.trim()) await onSubmit(line.trim(), [])
       process.exit(0) // input ended: exit now, not when the embedder child goes idle
     })()
-    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0) }
+    // Nobody to ask: tool requests are denied.
+    const ask = async (name: string, detail: string) => (out.write(`[denied ${name}: ${detail}]\n`), false)
+    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, activity: (_: Activity, __: number) => {} }
   }
 
   let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
   const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
   let pending = '' // streamed output without its newline yet
+  let pendingMd = false // the pending line is Claude's markdown (styled when shown and when finished)
+  let md = markdown() // markdown state (code blocks) for Claude's reply; reset by Rime's own lines
   let input = ''
   let cursor = 0
   let selected = 0
   let scroll = 0 // rows scrolled up from the bottom
+  let unseen = 0 // rows added below the view while scrolled up
+  let lastRows = 0 // the conversation's rows at the last render, and the width they were wrapped at
+  let lastWidth = 0
   let busy = false
   let busySince = 0 // when the reply started: the timer in the hint line
   let ticker: NodeJS.Timeout | undefined
+  let activity: Activity | undefined // what Claude is doing, while responding
+  let stepN = 1 // the live step's number
+  let exitArmed = false // Ctrl-C on an empty input: a second press within 2 s exits
+  let exitTimer: NodeJS.Timeout | undefined
   let status = '' // what runs in the background (the search model), after the hint; coloured by the caller
   let statusTimer: NodeJS.Timeout | undefined
   let corner = '' // right-aligned above the input, where Claude Code shows the effort (the context meter)
@@ -243,13 +462,35 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   // From the last render, for the mouse: every row (conversation, then the live rows), which rows are wraps,
   // and which row each screen row shows (-1: blank space between the conversation and the input).
   // last: last conversation row on screen; space: screen rows the conversation has
-  let rendered = { rows: [] as string[], cont: [] as boolean[], at: [] as number[], last: -1, space: 0 }
+  // A tool request waiting for the user (提訴): ← → choose, Enter confirms, Esc denies.
+  let asking: { name: string; detail: string; yes: boolean; done: (ok: boolean) => void } | undefined
+  let histAt = history.length // the history entry shown in the input; history.length = the message being written
+  let draft = '' // what was being written before stepping into the history
+  const pastes = new Map<number, string>() // placeholder number → the pasted text
+  const images = new Map<number, Image>() // [Image #n] → the image (numbered with the pastes, like Claude Code)
+  let imageInClipboard = false
+  let pasteCount = 0
+  // input: the input box's first row and its row count (0 while the permission prompt replaces it)
+  let rendered = { rows: [] as string[], cont: [] as boolean[], at: [] as number[], last: -1, space: 0, input: { row: 0, n: 0 } }
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
   function render() {
     const w = width()
     const h = out.rows || 24
+
+    const body: string[] = []
+    const cont: boolean[] = []
+    // The live step block goes after the conversation while responding (not while a request waits for you).
+    const work = busy && !asking ? workBlock(activity, stepN, w) : []
+    for (const l of [...header, ...lines, ...(pending ? [pendingMd ? md.peek(pending) : pending] : []), ...(work.length ? ['', ...work] : [])])
+      for (const [i, r] of wrap(l, w).entries()) body.push(r), cont.push(i > 0)
+    // Scrolled up: rows added below don't move what you're reading, and they're counted for the 受信 badge.
+    const grew = w === lastWidth ? body.length - lastRows : 0
+    if (scroll > 0 && grew) (scroll = Math.max(1, scroll + grew)), (unseen += Math.max(0, grew))
+    lastRows = body.length
+    lastWidth = w
+    if (!scroll) unseen = 0
 
     // The command menu sits above the input box. Hints in a column like Claude Code's: names at column 4,
     // hints starting ~42% across (measured from a Claude Code screenshot: column 62 of 139).
@@ -262,16 +503,32 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       return i === selected ? orange(name + desc) : name + styleText('dim', desc)
     })
     const rule = orangeDim('─'.repeat(w))
-    const right = notice ? green(notice) : corner
-    if (right) live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
+    // Notices (already coloured) take the corner's place; the clipboard hint (design A, 2026-12-12: the header's
+    // KEY:VALUE caps look) sits left of the sync rate.
+    const clip = imageInClipboard ? telemetry([['CLIPBOARD', 'IMAGE'], ['CTRL+V', 'PASTE']]) : ''
+    const right = [notice || clip, corner].filter(Boolean).join('   ')
+    // Always there (blank until something shows), so the input box never moves when a notice appears.
+    live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
-    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', 'responding…')}` : `${orangeDim(' 待機 ')} ${styleText('dim', 'standby · / for commands')}`
-    live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, ` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`)
+    const hint = asking ? '← → to choose · enter to confirm · esc to deny' : 'responding… · esc to interrupt'
+    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exitArmed ? 'Press Ctrl-C again to exit' : 'standby · / for commands')}`
+    if (asking) {
+      // The permission prompt takes the input box's place, between double rules (docs/DESIGN.md).
+      const title = `${orangeDim('══')} ${orange('提訴')} ${styleText('bold', 'REQUEST')} `
+      const option = (on: boolean, text: string) => (on ? orange(`❯ ${text}`) : styleText('dim', `  ${text}`))
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...wrap(`${orange(asking.name.toUpperCase())}  ${asking.detail}`, w))
+      live.push(`${option(asking.yes, '承認 approve')}    ${option(!asking.yes, '否決 deny')}`, orangeDim('═'.repeat(w)))
+    }
+    const inputRows = asking ? [] : boxRows(input, w, orange('❯'))
+    // The top rule: on the left where you are in the history, like Claude Code's "History 100/100"; on the
+    // right, while scrolled up, the way back down (click the rule).
+    const left = histAt < history.length ? `${orangeDim('─── ')}${historyLabel(histAt + 1, history.length)} ` : ''
+    const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
+    const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
+    if (!asking) live.push(top, ...inputRows, rule)
+    live.push(wrap(` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`, w)[0]) // one row, cut at the edge
 
-    const body: string[] = []
-    const cont: boolean[] = []
-    for (const l of [...header, ...lines, ...(pending ? [pending] : [])]) for (const [i, r] of wrap(l, w).entries()) body.push(r), cont.push(i > 0)
     const space = Math.max(0, h - live.length)
     scroll = Math.min(scroll, Math.max(0, body.length - space))
     const end = body.length - scroll
@@ -279,10 +536,10 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     const view = body.slice(first, end)
     while (view.length < space) view.push('')
     const at = [...view, ...live].map((_, s) => (s >= space ? body.length + s - space : first + s < end ? first + s : -1))
-    rendered = { rows: [...body, ...live], cont: [...cont, ...live.map(() => false)], at, last: end > first ? end - 1 : -1, space }
+    rendered = { rows: [...body, ...live], cont: [...cont, ...live.map(() => false)], at, last: end > first ? end - 1 : -1, space, input: { row: body.length + inputTop, n: inputRows.length } }
 
     // Cursor (1-based) at the end of the input before it, wrapped the same way as the input itself.
-    const before = wrap(`❯ ${input.slice(0, cursor)}`, w)
+    const before = boxRows(input.slice(0, cursor), w)
     let row = space + inputTop + before.length
     let col = cells(before.at(-1)!) + 1
     if (col > w) (row++, (col = 1))
@@ -293,13 +550,21 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
     }
     const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H\x1b[?25h`)
+    out.write(`\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking ? '' : '\x1b[?25h'}`)
   }
 
-  function write(text: string) {
+  // claude: the text is Claude's reply (markdown, styled line by line); anything else is Rime's own and ends a
+  // code block.
+  function write(text: string, claude = false) {
     const parts = (pending + text).split('\n')
     pending = parts.pop()!
-    lines.push(...parts)
+    for (const [i, p] of parts.entries()) {
+      const asMd = claude || (i === 0 && pendingMd)
+      if (!asMd) md = markdown()
+      const line = asMd ? md.line(p) : p
+      if (line !== null) lines.push(line)
+    }
+    pendingMd = !!pending && (claude || (!parts.length && pendingMd))
     render()
   }
 
@@ -315,10 +580,17 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     scroll = 0
     busy = true
     busySince = Date.now()
+    activity = undefined
     ticker = setInterval(render, 100) // the timer ticks; redraws stay at 10 a second
     write(echo(line))
+    const full = expand(line, pastes)
+    const sent = [...line.matchAll(/\[Image #(\d+)\]/g)].map(m => images.get(+m[1])).filter(i => i !== undefined)
+    images.clear()
+    if (full !== history.at(-1)) history.push(full)
+    histAt = history.length
+    pastes.clear()
     try {
-      await onSubmit(line)
+      await onSubmit(full, sent)
     } finally {
       busy = false
       clearInterval(ticker)
@@ -329,8 +601,8 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   // Alternate screen + mouse reporting with drags (SGR), like Claude Code. On exit the terminal comes back
   // exactly as it was before Rime started, and the farewell is printed there.
   // Rime draws and copies the selection itself (the terminal's own needs ⌘R in Terminal, ⌥ in iTerm2).
-  out.write('\x1b[?1049h\x1b[?1002h\x1b[?1006h')
-  process.on('exit', () => out.write(`\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
+  out.write('\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h')
+  process.on('exit', () => out.write(`\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
 
   function notify(text: string) {
     notice = text
@@ -376,7 +648,11 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       const text = empty ? '' : selectedText(rendered.rows, rendered.cont, sel.a, sel.b)
       if (!text) return void ((sel = undefined), render())
       copy(text)
-      return notify(`copied ${[...text].length} chars to clipboard`)
+      return notify(telemetry([['CLIPBOARD', 'COPIED'], ['CHARS', [...text].length]])) // design N3, like CLIPBOARD:IMAGE
+    }
+    if (button === 0 && scroll > 0 && rendered.input.n && rendered.at[y - 1] === rendered.input.row - 1) {
+      scroll = 0 // a click on the input's top rule while scrolled up: back to the bottom
+      return render()
     }
     if (button === 0) {
       const now = Date.now()
@@ -395,13 +671,91 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   }
   const close = () => process.exit(0)
 
+  function ctrlC() {
+    if (asking) return answer(false)
+    if (busy) return interrupt()
+    if (input) return set(''), (histAt = history.length), render()
+    if (exitArmed) return close()
+    exitArmed = true
+    clearTimeout(exitTimer)
+    exitTimer = setTimeout(() => ((exitArmed = false), render()), 2000)
+    render()
+  }
+
+  // Ctrl+V: an image goes in as [Image #n] (sent with the message), text like any paste.
+  async function pasteClipboard() {
+    const image = await clipboardImage()
+    if (image) {
+      images.set(++pasteCount, image)
+      insert(`[Image #${pasteCount}]`)
+      return render()
+    }
+    const text = await clipboardText()
+    if (text) return paste(text)
+    notify(`${orange('CLIPBOARD:')}${red('EMPTY')}`)
+  }
+
+  // ↑ older, ↓ newer; past the newest is the message that was being written.
+  function browse(dir: -1 | 1) {
+    const next = histAt + dir
+    if (next < 0 || next > history.length) return
+    if (histAt === history.length) draft = input
+    histAt = next
+    set(histAt === history.length ? draft : history[histAt])
+  }
+
+  function insert(text: string) {
+    input = input.slice(0, cursor) + text + input.slice(cursor)
+    cursor += text.length
+    selected = 0
+  }
+
+  // Pasted text goes in as typed (newlines included), a long or multi-line paste as a placeholder.
+  function paste(text: string) {
+    text = text.replace(/\r\n?/g, '\n')
+    const label = pill(pasteCount + 1, text)
+    if (label) pastes.set(++pasteCount, text)
+    insert(label ?? text)
+    sel = undefined
+    render()
+  }
+
+  // The selected part of the input, if the whole selection is inside the input box.
+  function inputSelection() {
+    const { row, n } = rendered.input
+    if (!sel || !n) return
+    const inBox = (p: Point) => p.row >= row && p.row < row + n
+    if (!inBox(sel.a) || !inBox(sel.b)) return
+    const [from, to] = inputSpan(input, width(), { row: sel.a.row - row, col: sel.a.col }, { row: sel.b.row - row, col: sel.b.col })
+    return to > from ? ([from, to] as [number, number]) : undefined
+  }
+
   // Mouse reports are taken out of the input before key parsing.
   // ponytail: a mouse report split across two reads leaks as typed text; buffer it if that ever shows up
   const keys = new PassThrough()
   process.stdin.setRawMode(true)
+  let pasting: string | undefined // a paste still arriving (big pastes come in several reads)
   process.stdin.on('data', (buf: Buffer) => {
+    let s = buf.toString('utf8')
+    while (s) {
+      if (pasting !== undefined) {
+        const end = s.indexOf(PASTE_END)
+        if (end < 0) return void (pasting += s)
+        paste(pasting + s.slice(0, end))
+        pasting = undefined
+        s = s.slice(end + PASTE_END.length)
+      } else {
+        const start = s.indexOf(PASTE_START)
+        typed(start < 0 ? s : s.slice(0, start))
+        if (start < 0) return
+        pasting = ''
+        s = s.slice(start + PASTE_START.length)
+      }
+    }
+  })
+  function typed(s: string) {
     let wheel = 0
-    const rest = buf.toString('utf8').replace(MOUSE, (_, b: string, x: string, y: string, kind: string) => {
+    const rest = s.replace(MOUSE, (_, b: string, x: string, y: string, kind: string) => {
       const button = +b & ~(4 | 8 | 16) // without Shift/Alt/Ctrl
       if (button === 64) wheel += WHEEL
       else if (button === 65) wheel -= WHEEL
@@ -412,35 +766,64 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
       scroll = Math.max(0, scroll + wheel)
       render()
     }
-    if (rest) feed(keys, rest)
-  })
+    // Shift+Enter as kitty's CSI u or xterm's modifyOtherKeys: passed on as Esc + Enter (readline knows that one).
+    if (rest) feed(keys, rest.replace(/\x1b\[13;2u|\x1b\[27;2;13~/g, '\x1b\r'))
+  }
   emitKeypressEvents(keys)
   // ponytail: no bracketed paste, so a pasted newline submits; handle it when multi-line input matters
   keys.on('keypress', (str: string | undefined, key: Key = {}) => {
     const menu = suggest(input, commands)
-    // Key combinations only when the user asks for one (see DECISIONS.md). Ctrl-C stays: raw mode
-    // swallows the terminal's own interrupt, so this is the way out if the input misbehaves.
-    if (key.ctrl && key.name === 'c') return close()
+    // Key combinations only when the user asks for one (see DECISIONS.md). Ctrl-C works like Claude Code's
+    // (asked for): it stops a reply, denies a request, clears the input, and on an empty input exits when
+    // pressed twice. It's also the way out if the input misbehaves (raw mode swallows the terminal's interrupt).
+    if (key.ctrl && key.name === 'c') return ctrlC()
+    if (key.ctrl && key.name === 'v' && !asking) return void pasteClipboard() // asked for: paste, images too, like Claude Code
+    // Backspace or Delete on a selection inside the input box deletes the selected text, like Claude Code.
+    const cut = !asking && sel && (key.name === 'backspace' || key.name === 'delete') ? inputSelection() : undefined
     sel = undefined // typing clears the selection, as in Claude Code
+    if (cut) {
+      input = input.slice(0, cut[0]) + input.slice(cut[1])
+      cursor = cut[0]
+      return render()
+    }
+    if (asking) {
+      if (key.name === 'left' || key.name === 'right' || key.name === 'tab') asking.yes = !asking.yes
+      else if (key.name === 'return' || key.name === 'escape') answer(key.name === 'return' && asking.yes)
+      return render()
+    }
+    if (busy && key.name === 'escape') return interrupt()
+    // A new line, like Claude Code: Shift+Enter (terminals that report it, or set up to send Esc + Enter),
+    // Option+Enter (Option as Meta), or a backslash typed right before Enter.
+    if (key.name === 'return' && (key.shift || key.meta || input.slice(0, cursor).endsWith('\\'))) {
+      if (!key.shift && !key.meta) (input = input.slice(0, cursor - 1) + input.slice(cursor)), cursor--
+      insert('\n')
+      return render()
+    }
     if (key.name === 'return') return void submit(menu.length ? menu[selected].name : input.trim())
 
     if (menu.length && key.name === 'up') selected = (selected + menu.length - 1) % menu.length
     else if (menu.length && key.name === 'down') selected = (selected + 1) % menu.length
+    else if (key.name === 'up' || key.name === 'down') {
+      const dir = key.name === 'up' ? -1 : 1
+      const moved = lineMove(input, cursor, dir)
+      if (moved !== undefined) cursor = moved
+      else browse(dir)
+    }
     else if (menu.length && key.name === 'tab') set(menu[selected].name)
-    else if (key.name === 'escape') set('')
+    else if (key.name === 'escape') set(''), (histAt = history.length)
     else if (key.name === 'backspace' && cursor) {
-      input = input.slice(0, cursor - 1) + input.slice(cursor)
-      cursor--
+      // Alt+Backspace (asked for): the word before the cursor. Backspace after a paste placeholder: all of it.
+      const afterPill = PILL_END.test(input.slice(0, cursor))
+      const start = key.meta || afterPill ? wordStart(input, cursor) : cursor - 1
+      input = input.slice(0, start) + input.slice(cursor)
+      cursor = start
     } else if (key.name === 'delete') input = input.slice(0, cursor) + input.slice(cursor + 1)
     else if (key.name === 'left') cursor = Math.max(0, cursor - 1)
     else if (key.name === 'right') cursor = Math.min(input.length, cursor + 1)
     else if (key.name === 'home') cursor = 0
     else if (key.name === 'end') cursor = input.length
-    else if (str && !key.ctrl && !key.meta && str >= ' ') {
-      input = input.slice(0, cursor) + str + input.slice(cursor)
-      cursor += str.length
-      selected = 0
-    } else return
+    else if (str && !key.ctrl && !key.meta && str >= ' ') insert(str)
+    else return
     render()
   })
   out.on('resize', render)
@@ -454,8 +837,31 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     }, 100)
   }
 
+  // The answer stays in the transcript as the 決議 (decision): a green 承認 or red 否決 badge.
+  function answer(ok: boolean) {
+    const done = asking!.done
+    asking = undefined
+    write(`${orangeDim('決議')} ${ok ? `${onGreen(' 承認 ')} approved` : `${onError(' 否決 ')} denied`}\n`)
+    done(ok)
+  }
+  const ask = (name: string, detail: string) =>
+    new Promise<boolean>(done => {
+      asking = { name, detail, yes: true, done }
+      scroll = 0
+      render()
+    })
+
+  const checkClipboard = async () => {
+    const has = await hasClipboardImage()
+    if (has !== imageInClipboard) (imageInClipboard = has), render()
+  }
+  setInterval(checkClipboard, 2000).unref()
+  void checkClipboard()
+
   render()
   const setCorner = (text: string) => ((corner = text), render())
   const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
-  return { write, status: setStatus, corner: setCorner, header: setHeader, close }
+  // Shown by the next redraw (the timer redraws 10 times a second while responding). n: the live step's number.
+  const setActivity = (a: Activity, n: number) => void ((activity = a), (stepN = n))
+  return { write, status: setStatus, corner: setCorner, header: setHeader, close, ask, activity: setActivity }
 }

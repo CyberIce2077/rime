@@ -51,11 +51,11 @@ export function openStore(file: string) {
     CREATE TABLE IF NOT EXISTS pieces (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id), model TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS pieces_turn ON pieces(turn_id);
   `)
-  // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11); ALTER for databases made before
-  // (fails harmlessly once done).
-  for (const column of ['name TEXT', 'branch TEXT', 'episode INTEGER']) {
+  // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11) and for real token counts (turns.tokens:
+  // what the turn added to the context, from Claude); ALTER for databases made before (fails harmlessly once done).
+  for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT']) {
     try {
-      db.exec(`ALTER TABLE sessions ADD COLUMN ${column}`)
+      db.exec(`ALTER TABLE ${column}`)
     } catch {}
   }
   // episode: the session's number in its folder (3 = 第参話), set when it's saved. Sessions from before the
@@ -89,11 +89,12 @@ export function openStore(file: string) {
                   VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(max(episode), 0) + 1 FROM sessions WHERE project = ?2))`).run(sessionId, project, now, branch ?? null)
       const n = (db.prepare('SELECT count(*) AS c FROM turns WHERE session_id = ?').get(sessionId) as { c: number }).c + 1
       const turnId = db
-        .prepare('INSERT INTO turns (session_id, n, user, reply, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(sessionId, n, turn.user, turn.reply, now).lastInsertRowid
+        .prepare('INSERT INTO turns (session_id, n, user, reply, created_at, tokens, steps) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(sessionId, n, turn.user, turn.reply, now, turn.tokens ?? null, turn.steps?.length ? JSON.stringify(turn.steps) : null).lastInsertRowid
       const call = db.prepare('INSERT INTO tool_calls (turn_id, name, input, output) VALUES (?, ?, ?, ?)')
       for (const t of turn.tools) call.run(turnId, t.name, t.input, t.output)
-      const text = [turn.user, turn.reply, ...turn.tools.flatMap(t => [t.input, t.output])].join('\n')
+      // Thinking summaries are searchable too (recall can find what Claude was weighing).
+      const text = [turn.user, turn.reply, ...turn.tools.flatMap(t => [t.input, t.output]), ...(turn.steps ?? []).flatMap(s => s.thought ?? [])].join('\n')
       db.prepare('INSERT INTO search (text, turn_id) VALUES (?, ?)').run(text, turnId)
       db.exec('COMMIT')
     } catch (e) {
@@ -116,16 +117,18 @@ export function openStore(file: string) {
                       WHERE s.project = ? ORDER BY t.id DESC LIMIT 1`).get(project)
     ) as { id: string } | undefined
     if (!row) return undefined
-    const turns = db.prepare('SELECT id, user, reply FROM turns WHERE session_id = ? ORDER BY n').all(row.id) as {
+    const turns = db.prepare('SELECT id, user, reply, tokens, steps FROM turns WHERE session_id = ? ORDER BY n').all(row.id) as {
       id: number
       user: string
       reply: string
+      tokens: number | null
+      steps: string | null
     }[]
     const calls = db.prepare('SELECT name, input, output FROM tool_calls WHERE turn_id = ? ORDER BY id')
     return {
       id: row.id,
       // node:sqlite rows have no prototype; spread them into plain objects
-      turns: turns.map(t => ({ user: t.user, reply: t.reply, tools: calls.all(t.id).map(c => ({ ...c })) as Turn['tools'] })),
+      turns: turns.map(t => ({ user: t.user, reply: t.reply, tools: calls.all(t.id).map(c => ({ ...c })) as Turn['tools'], ...(t.tokens !== null && { tokens: t.tokens }), ...(t.steps && { steps: JSON.parse(t.steps) }) })),
     }
   }
 
@@ -146,6 +149,11 @@ export function openStore(file: string) {
       .all(project ?? null, project ?? null)
       .map(r => ({ ...r })) as SessionRow[]
   }
+
+  // The project's latest messages, oldest first: what ↑ in the input steps back through.
+  const prompts = (project: string, limit = 100) =>
+    (db.prepare(`SELECT user FROM (SELECT t.id, t.user FROM turns t JOIN sessions s ON s.id = t.session_id
+                 WHERE s.project = ? ORDER BY t.id DESC LIMIT ?) ORDER BY id`).all(project, limit) as { user: string }[]).map(r => r.user)
 
   const rename = (id: string, name: string) => void db.prepare('UPDATE sessions SET name = ? WHERE id = ?').run(name, id)
 
@@ -228,5 +236,5 @@ export function openStore(file: string) {
       })
   }
 
-  return { saveTurn, matching, load, sessions, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
+  return { saveTurn, matching, load, sessions, prompts, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
 }

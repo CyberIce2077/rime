@@ -150,3 +150,11 @@ test('episodes are stored per folder; a gap is never filled', async () => {
   assert.deepEqual(Object.fromEntries(store.sessions().map(r => [r.id, r.episode])), { b: 2, c: 1, d: 3, e: 4 })
   store.close()
 })
+
+test('steps and token counts are saved with the turn; thinking summaries are searchable', () => {
+  const store = openStore(':memory:')
+  const steps = [{ kanji: '思考', text: 'Checking the loader', ms: 2100, thought: 'Checking the loader\nThe parser returns null for an empty file' }, { kanji: '実行', text: 'BASH false', ms: 40, failed: true }]
+  store.saveTurn('a', '/p', { ...turn('fix it'), tokens: 512, steps })
+  assert.deepEqual(store.load('/p', 'a')?.turns[0], { ...turn('fix it'), tokens: 512, steps })
+  assert.match(store.search('parser returns null')[0]?.snippet ?? '', /parser/)
+})

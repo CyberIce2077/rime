@@ -1,26 +1,25 @@
 #!/usr/bin/env node
-// Rime: the demo backend behind a Claude-style terminal UI, with sessions in SQLite and hybrid
-// search (keywords + embeddings) over them. Shows what each call would send (system + project memory +
-// task state + last turns, capped tool output) next to the full history.
+// Rime: Claude (Agent SDK, the user's own login) behind a Claude-style terminal UI, with sessions in SQLite
+// and hybrid search (keywords + embeddings) over them. Each call sends system + project memory + task
+// state + last turns with capped tool output, never the full history.
 // Usage: rime                  start a new session
 //        rime --resume [id]    resume a session (pick one if no id)
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { styleText } from 'node:util'
-import { assemble, cap, fullHistory, tokens, type ToolCall, type Turn } from './context.ts'
-import { demoReply, type Reply } from './demo.ts'
+import { claudeTurn, type Usage } from './claude.ts'
+import { assemble, cap, historyTokens, message, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { hitLine, openStore } from './store.ts'
-import { alert, bar, blue, echo, eva02, eye, green, onRed, orange, red, startUI, telemetry, type Command } from './ui.ts'
+import { alert, bar, blue, echo, eva02, eye, green, headline, kanjiFor, onRed, orange, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.11'
+const VERSION = '0.0.12'
 const project = process.cwd()
 const home = homedir()
 const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project // as shown
@@ -29,8 +28,13 @@ const store = openStore(join(homedir(), '.rime', 'rime.db'))
 const dim = (s: string) => styleText('dim', s)
 const count = (s: string) => s.split('\n').length
 // A tool call: its name as a label, the input, then the output's lines and what the model sees of them.
-const toolLine = (t: ToolCall) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input)}  ${telemetry([['LINES', count(t.output)], ['MODEL_SEES', count(cap(t.output))]])}\n`
-const transcript = (ts: Turn[]) => ts.map(t => echo(t.user) + t.tools.map(toolLine).join('') + `${t.reply}\n\n`).join('')
+// LINES: the output's lines; for write, the lines of the file it wrote (its output is "wrote N lines").
+const lines = (t: ToolCall) => Number((t.name === 'write' && t.output.match(/^wrote (\d+) lines$/)?.[1]) || count(t.output))
+// seen: what the model got (later turns see every old output capped like this).
+const toolLine = (t: ToolCall, seen = cap(t.output)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry([['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
+// Saved steps come back as the rows they were (turns from before steps were saved show their tool lines).
+const stepRows = (t: Turn) => t.steps!.map((s, i) => stepRow(i + 1, s.kanji, s.text, s.ms, (process.stdout.columns || 80) - 1, s.failed) + '\n').join('') + '\n'
+const transcript = (ts: Turn[]) => ts.map(t => echo(t.user) + (t.steps?.length ? stepRows(t) : t.tools.map(c => toolLine(c)).join('')) + `${renderMarkdown(t.reply)}\n\n`).join('')
 
 let branch: string | undefined // the git branch, shown and filtered by in the resume picker
 try {
@@ -82,22 +86,41 @@ const turns: Turn[] = resumed?.turns ?? []
 
 let memory = store.getState(project, null) // shared by every session of this project
 let state = store.getState(project, id) // this session's task state
-const k = (s: string) => (tokens(s) < 1000 ? `${tokens(s)}` : `${(tokens(s) / 1000).toFixed(1)}k`)
+const kn = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
+const k = (s: string) => kn(tokens(s))
+// What the turn really cost, from Claude: input over all steps (and how much of it came from the cache).
+const used = (u: Usage) => `${telemetry([['IN', kn(u.input)], ['CACHED', kn(u.cached)], ['OUT', kn(u.output)], ['STEPS', u.steps]])}\n`
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [{ name: '/exit', desc: 'Exit Rime', run: () => ui.close() }]
 
-function meter() {
-  const { prompt, parts, kept } = assemble(memory, state, turns)
-  const sends = telemetry([['SENDS', k(prompt)], ['SYSTEM', k(parts.system)], ['MEMORY', k(parts.memory)], ['STATE', k(parts.state)], ['TURNS', `${k(parts.turns)} (LAST ${kept}/${turns.length})`]])
-  return `${sends}${dim('  //  ')}${telemetry([['HISTORY', k(fullHistory(turns))]])}`
+// The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
+// schemas): measured from Claude as the first step's input minus Rime's message. Until the first call measures
+// it, the usual size (2.2k, measured 2026-12-12), so the sync rate shows from the start. It doesn't change
+// between calls, but Rime's own part is estimated (chars ÷ 4, low for code), so a call with a lot of code made
+// it look bigger: the lowest measurement of the run is kept.
+let fixed = 2200
+let measured = false
+
+// What the next call sends (the fixed part + project memory + task state + last turns) against what an
+// append-only agent would carry by now (the fixed part + every turn in full, real counts where Claude gave them).
+function sizes() {
+  const { parts, kept } = assemble(memory, state, turns)
+  const sends = fixed + tokens(message(memory, state, turns, ''))
+  return { parts, kept, sends, history: fixed + historyTokens(turns) }
 }
 
-// Right-aligned above the input: what the next call sends against the full history.
+function meter() {
+  const { parts, kept, sends, history } = sizes()
+  const next = telemetry([['SENDS', kn(sends)], ['FIXED', kn(fixed)], ['MEMORY', k(parts.memory)], ['STATE', k(parts.state)], ['TURNS', `${k(parts.turns)} (LAST ${kept}/${turns.length})`]])
+  return `${next}${dim('  //  ')}${telemetry([['HISTORY', kn(history)]])}`
+}
+
 // Right-aligned above the input, the sync rate: the share of the history the next call doesn't resend, in
 // EVA-02 red (a full bar = Rime doing its job). The exact numbers are in the line under each reply.
 function showContext() {
   if (!turns.length) return
-  const sync = Math.max(0, 1 - tokens(assemble(memory, state, turns).prompt) / tokens(fullHistory(turns)))
+  const { sends, history } = sizes()
+  const sync = Math.max(0, 1 - sends / history)
   ui.corner(`${orange('SYNC')} ${bar(sync, 8, eva02)} ${styleText('bold', eva02(`${(sync * 100).toFixed(1)}%`))}`)
 }
 
@@ -151,45 +174,71 @@ watch((s: EmbedderState) => {
   showStatus()
 })
 
-// Demo of the coming recall tool: hybrid search over every session of every project, as short hit lines.
-async function recall(query: string): Promise<Reply> {
+// The model's recall tool: hybrid search over every session of every project, as short hit lines.
+async function recall(query: string) {
   ui.status(blue('searching…'))
   const vector = vectors ? (await embed([query], true).catch(() => []))[0] : undefined
   showStatus()
-  const hits = store.search(query, undefined, 10, vector).map(hitLine).join('\n') || '(no matches)'
-  return {
-    tools: [{ name: 'recall', input: query, output: hits }],
-    reply: `${hits}\n\nSearched by ${vector ? 'keywords and meaning' : 'keywords only'}; a model gets these lines (~30 tokens each) and opens the turn it needs.`,
-  }
+  return store.search(query, undefined, 10, vector).map(hitLine).join('\n') || '(no matches)'
 }
 
-async function handle(line: string) {
+let abort: AbortController | undefined // the running turn; Esc aborts it
+
+async function handle(line: string, images: Image[] = []) {
   if (line.startsWith('/')) {
     const c = commands.find(c => c.name === line.split(' ')[0])
     return c ? c.run() : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
   }
-  const query = line.match(/^recall\b:?\s*(.+)/i)?.[1]
-  const r = query ? await recall(query) : demoReply(line, memory, state)
-  ui.write(r.tools.map(toolLine).join(''))
-  if (r.memory !== undefined) store.setState(project, null, (memory = r.memory))
-  if (r.state !== undefined) store.setState(project, id, (state = r.state))
-  for (const word of r.reply.split(/(?<= )/)) {
-    ui.write(word)
-    await sleep(15)
+  let last = '\n' // last character written, so a step row or error starts on its own line
+  const out = (s: string, claude = false) => void (s && (ui.write(s, claude), (last = s.at(-1)!)))
+  const own = () => (last === '\n' ? '' : '\n\n')
+  // Finished steps (each thinking block, each tool run) become rows: ✓ 第壱段 思考 … 2.1 s. The reply starts
+  // a blank line below them.
+  let afterRow = false
+  const width = () => (process.stdout.columns || 80) - 1
+  const steps: Step[] = []
+  const row = (s: Step) => (steps.push(s), out(own() + stepRow(steps.length, s.kanji, s.text, s.ms, width(), s.failed) + '\n'), (afterRow = true))
+  abort = new AbortController()
+  const sent = message(memory, state, turns, line)
+  const r = await claudeTurn(
+    sent,
+    project,
+    {
+      activity: a => ui.activity(a, steps.length + 1),
+      thought: (summary, ms) => row({ kanji: '思考', text: headline(summary), ms, thought: summary }),
+      text: s => (afterRow && ((afterRow = false), out('\n')), out(s, true)), // Claude's markdown, styled
+      tool: (c, seen, ms, failed) =>
+        row({ kanji: kanjiFor(c.name), text: `${c.name.toUpperCase()} ${c.input.split('\n')[0]}  LINES:${lines(c)}  MODEL_SEES:${count(seen)}`, ms, ...(failed && { failed }) }),
+      ask: ui.ask,
+      memory: text => store.setState(project, null, (memory = text)),
+      state: text => store.setState(project, id, (state = text)),
+      recall,
+    },
+    abort,
+    images,
+  )
+  abort = undefined
+  if (r.error) out(`${own()}${alert(' 警告 ')} ${red(r.error)}\n`)
+  if (!r.reply && !r.tools.length) return void ui.write('\n') // nothing happened (e.g. not signed in): nothing to save
+  if (r.usage?.start) {
+    const m = Math.max(0, r.usage.start - tokens(sent))
+    fixed = measured ? Math.min(fixed, m) : m
+    measured = true
   }
-  const turn = { user: line, tools: r.tools, reply: r.reply }
+  // What the turn added: the message, then every step's replies, tool calls and results (real, from Claude).
+  const turn = { user: line, tools: r.tools, reply: r.reply || `(${r.error ?? 'no reply'})`, tokens: r.usage && r.usage.added + tokens(line), steps }
   turns.push(turn)
   store.saveTurn(id, project, turn, branch)
   if (turns.length === 1) ui.header(header()) // saved: the session id can be resumed now
   void index()
-  ui.write(`\n${meter()}\n\n`)
+  ui.write(`${own()}${r.usage ? used(r.usage) : ''}${meter()}\n\n`)
   showContext()
 }
 
 // Like Claude Code: after exiting, say how to come back to this conversation.
 const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`rime --resume ${id}`)}\n` : '')
 
-const ui = startUI(commands, handle, farewell)
+const ui = startUI(commands, handle, farewell, () => abort?.abort(), store.prompts(project))
 // First run (or the model was deleted): fetch it in the background; search is keywords only until it lands.
 // Offline or failed: try again next start.
 downloading = store.vectors && !vectors
@@ -208,19 +257,18 @@ const stripes = orange('╱'.repeat(8))
 const header = () =>
   [
     ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'DEMO'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
     '',
     // 起動 (boot): what Rime checked on start. The search model is READY once on disk (it loads on first use).
     ` ${orange('起動')} ${dim('BOOT')}   ${dim('DATABASE ···')} ${green('OK')}   ${dim('SEARCH MODEL ···')} ${
       !store.vectors ? dim('OFF') : downloading ? blue('DOWNLOADING') : vectors ? green('READY') : red('MISSING')
-    }   ${dim('BACKEND ···')} ${orange('DEMO')}`,
+    }   ${dim('BACKEND ···')} ${orange('CLAUDE')}`,
   ].join('\n') + '\n\n'
 ui.header(header())
 
 // A resumed session opens with a title card, like an episode's: 第参話 = this folder's 3rd session.
 if (resumed) ui.write(`${titleCard(store.sessions(project).find(r => r.id === id)!, (process.stdout.columns || 80) - 1)}\n\n`)
 ui.write(transcript(turns))
-if (turns.length) ui.write(`${meter()}\n\n`)
 showContext()
 void index()

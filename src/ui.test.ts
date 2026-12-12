@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bar, cells, clock, highlight, lineAt, numeral, selectedText, suggest, wordAt, wrap, type Command } from './ui.ts'
+import { bar, boxRows, cells, historyLabel, markdown, renderMarkdown, jumpLabel, headline, stepRow, took, wordWrap, workBlock, clock, expand, highlight, inputSpan, lineAt, lineMove, numeral, pill, selectedText, suggest, wordAt, wordStart, wrap, type Command } from './ui.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
   assert.deepEqual(wrap('abcdefg', 3), ['abc', 'def', 'g'])
@@ -68,4 +68,90 @@ test('double-click selects a word (across a wrap), triple-click the whole line',
   const line = lineAt(cont, 1)
   assert.equal(selectedText(rows, cont, line.a, line.b), '⏺ READ src/config.ts now')
   assert.deepEqual(lineAt(cont, 2), { a: { row: 2, col: 0 }, b: { row: 2, col: Infinity } })
+})
+
+test('a long or multi-line paste becomes a placeholder; the full text is sent', () => {
+  assert.equal(pill(1, 'short'), undefined)
+  assert.equal(pill(2, 'a\nb\nc'), '[Pasted text #2 +2 lines]')
+  assert.equal(pill(3, 'x'.repeat(801)), '[Pasted text #3]')
+  const pastes = new Map([[2, 'a\nb\nc']])
+  assert.equal(expand('see [Pasted text #2 +2 lines] and [Pasted text #9]', pastes), 'see a\nb\nc and [Pasted text #9]')
+})
+
+test('Alt+Backspace deletes the word before the cursor, or a whole placeholder', () => {
+  assert.equal(wordStart('git commit  ', 12), 4)
+  assert.equal(wordStart('git commit', 10), 4)
+  assert.equal(wordStart('git commit', 3), 0)
+  assert.equal(wordStart('fix [Pasted text #1 +70 lines]', 30), 4)
+})
+
+test('a selection in the input box maps to the text under it', () => {
+  // "❯ hello world" in one row: cells 2–6 are "hello"
+  assert.deepEqual(inputSpan('hello world', 80, { row: 0, col: 2 }, { row: 0, col: 6 }), [0, 5])
+  assert.deepEqual(inputSpan('hello world', 80, { row: 0, col: 8 }, { row: 0, col: 3 }), [1, 7]) // dragged backwards
+  // wrapped at 6 cells: row 0 "❯ abcd", row 1 "efgh"; to the end of row 0 (Infinity) and into row 1
+  assert.deepEqual(inputSpan('abcdefgh', 6, { row: 0, col: 4 }, { row: 0, col: Infinity }), [2, 4])
+  assert.deepEqual(inputSpan('abcdefgh', 6, { row: 0, col: 5 }, { row: 1, col: 1 }), [3, 6])
+  assert.deepEqual(inputSpan('漢字', 80, { row: 0, col: 3 }, { row: 0, col: 3 }), [0, 1]) // wide chars: 2 cells each
+})
+
+test('multi-line input: later lines indented, selections across lines', () => {
+  assert.deepEqual(boxRows('ab\ncd', 80), ['❯ ab', '  cd'])
+  assert.deepEqual(boxRows('abcdefgh\nx', 6), ['❯ abcd', 'efgh', '  x'])
+  // "❯ ab" / "  cd": from b (row 0, cell 3) to c (row 1, cell 2) takes "b\nc"
+  assert.deepEqual(inputSpan('ab\ncd', 80, { row: 0, col: 3 }, { row: 1, col: 2 }), [1, 4])
+  assert.deepEqual(inputSpan('ab\ncd', 80, { row: 1, col: 0 }, { row: 1, col: Infinity }), [3, 5]) // the whole second line
+})
+
+test('↑/↓ move between lines of multi-line input, at the same column', () => {
+  assert.equal(lineMove('ab\ncd', 4, -1), 1) // c|d → a|b
+  assert.equal(lineMove('ab\ncd', 1, 1), 4)
+  assert.equal(lineMove('abcdef\nx', 8, -1), 1) // x| → a|bcdef
+  assert.equal(lineMove('x\nabcdef', 6, -1), 1) // past the end of a shorter line: its end
+  assert.equal(lineMove('\nx', 2, -1), 0)
+  assert.equal(lineMove('ab', 1, -1), undefined) // first line: history
+  assert.equal(lineMove('ab\ncd', 4, 1), undefined) // last line: history
+})
+
+
+test('steps: a finished step is one row that fits, the live step a block with its thinking', () => {
+  const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
+  assert.equal(took(2140), '2.1 s')
+  assert.equal(took(65_000), '1m 05s')
+  assert.equal(headline('**Checking the loader**\n\nI will read it.'), 'Checking the loader')
+  const row = plain(stepRow(1, '思考', 'Checking how the config loader treats an empty file before changing it', 2140, 60))
+  assert.equal(cells(row), 60)
+  assert.ok(row.startsWith('✓ 第壱段 思考 Checking') && row.includes('…') && row.endsWith(' 2.1 s'))
+  assert.ok(plain(stepRow(3, '実行', 'BASH false', 100, 60, true)).startsWith('✗ 第参段 実行 BASH false'))
+  const since = 1000
+  const thinking = workBlock({ phase: 'thinking', thought: '**Plan**\none\ntwo\nthree', since, step: 1, out: 1200 }, 4, 80, since + 1800).map(plain)
+  assert.deepEqual(thinking, ['◢ 第肆段 思考中 THINKING  00:01.80 · 1.2k tokens', '  one', '  two', '  three'])
+  assert.deepEqual(workBlock({ phase: 'running', tool: 'bash', detail: 'npm test', since, step: 2, out: 10 }, 5, 80, since + 3210).map(plain), ['◤ 第伍段 実行中 BASH npm test  00:03.21 · 10 tokens'])
+  assert.deepEqual(workBlock({ phase: 'writing', since, step: 2, out: 10 }, 5, 80), [])
+})
+
+test('wordWrap breaks between words, cuts only words longer than a row', () => {
+  assert.deepEqual(wordWrap('order them by the Greek alphabet. Alpha comes first', 20), ['order them by the', 'Greek alphabet.', 'Alpha comes first'])
+  assert.deepEqual(wordWrap('a abcdefghij b', 4), ['a', 'abcd', 'efgh', 'ij b'])
+})
+
+test('jump to bottom: 最下部 while scrolled up, a 受信 count when new lines arrive below', () => {
+  const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '')
+  assert.equal(plain(jumpLabel(0)), '最下部 JUMP TO BOTTOM (CLICK) ↓')
+  assert.equal(plain(jumpLabel(1)), ' 受信  1 NEW LINE JUMP TO BOTTOM (CLICK) ↓')
+  assert.equal(plain(jumpLabel(12)), ' 受信  12 NEW LINES JUMP TO BOTTOM (CLICK) ↓')
+})
+
+test('markdown (M4): bold, code chips, panel headings, code blocks behind a gutter; fences hidden', () => {
+  const plain = (s: string | null) => (s ?? '∅').replace(/\x1b\[[0-9;]*m/g, '')
+  const md = markdown()
+  assert.equal(plain(md.line('1. **Snowflake game (`index.html`):** a yeti')), '1. Snowflake game (`index.html`): a yeti') // no colours in tests: backticks stay
+  assert.equal(plain(md.line('## Boss level')), '▍BOSS LEVEL')
+  assert.equal(md.line('```js'), null)
+  assert.equal(plain(md.peek('open **x**')), '  │ open **x**') // inside a block: as written
+  assert.equal(plain(md.line('open **x**')), '  │ open **x**')
+  assert.equal(md.line('```'), null)
+  assert.equal(plain(md.line('done **now**')), 'done now')
+  assert.equal(plain(renderMarkdown('# Hi\n```\na\n```\nb')), '▍HI\n  │ a\nb')
+  assert.equal(plain(historyLabel(9, 12)), '履歴 HISTORY 9/12 (↑↓)')
 })

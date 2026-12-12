@@ -1,6 +1,6 @@
 {
   "name": "rime",
-  "version": "0.0.11",
+  "version": "0.0.12",
   "description": "A coding CLI that never runs out of context.",
   "private": true,
   "type": "module",
@@ -20,7 +20,9 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.346",
     "node-llama-cpp": "^3.22.4",
-    "sqlite-vec": "^0.1.9"
+    "sqlite-vec": "^0.1.9",
+    "zod": "^4.6.7"
   }
 }

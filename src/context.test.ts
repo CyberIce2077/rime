@@ -1,7 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assemble, cap, fullHistory } from './context.ts'
-import { demoReply } from './demo.ts'
+import { assemble, cap, historyTokens, message, tokens } from './context.ts'
 
 test('cap keeps short output and elides the middle of long output', () => {
   assert.equal(cap('a\nb'), 'a\nb')
@@ -12,7 +11,8 @@ test('cap keeps short output and elides the middle of long output', () => {
 })
 
 test('assemble sends memory, state and only the last turns, capped', () => {
-  const { tools } = demoReply('run the tests', '', '')
+  const output = Array.from({ length: 399 }, (_, i) => `✓ test ${i + 1} passes`).join('\n') + '\n399 passed, 1 failed'
+  const tools = [{ name: 'bash', input: 'npm test', output }]
   const turns = Array.from({ length: 10 }, (_, i) => ({ user: `q${i}`, tools, reply: `a${i}` }))
   const { prompt, kept } = assemble('- we use SQLite\n', '- [ ] add search\n', turns, 4)
   assert.equal(kept, 4)
@@ -21,10 +21,15 @@ test('assemble sends memory, state and only the last turns, capped', () => {
   assert.ok(!prompt.includes('user: q5'))
   assert.ok(prompt.includes('user: q6'))
   assert.ok(prompt.includes('399 passed, 1 failed')) // the tail survives capping
-  assert.ok(prompt.length < fullHistory(turns).length / 10)
+  assert.ok(tokens(prompt) < historyTokens(turns) / 10)
+  assert.equal(historyTokens([{ user: 'q', tools, reply: 'a', tokens: 7 }, { user: 'q', tools: [], reply: 'a' }]), 7 + tokens('user: q\nassistant: a'))
 })
 
-test('remember goes to the project memory, todo to the task state', () => {
-  assert.equal(demoReply('remember we use SQLite', '- a\n', '').memory, '- a\n- we use SQLite\n')
-  assert.equal(demoReply('todo add search', '', '').state, '- [ ] add search\n')
+test('message has memory, state, last turns and the message, not the system prompt', () => {
+  const m = message('- we use SQLite\n', '', [{ user: 'q', tools: [], reply: 'a' }], 'next')
+  assert.ok(m.startsWith('# Project memory\n- we use SQLite'))
+  assert.ok(m.includes('# Task state\n(empty)'))
+  assert.ok(m.includes('user: q\nassistant: a'))
+  assert.ok(m.endsWith('# Message\nnext'))
+  assert.ok(!m.includes('You are Rime'))
 })
