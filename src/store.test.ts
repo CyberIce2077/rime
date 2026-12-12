@@ -19,6 +19,17 @@ test('turns are saved per session and project; no id resumes the most recent ses
   assert.equal(store.load('/other')?.id, 'c')
 })
 
+test('episode: a session\'s place among its project\'s sessions, oldest first', async () => {
+  const store = openStore(':memory:')
+  store.saveTurn('a', '/p', turn('one'))
+  await new Promise(r => setTimeout(r, 5)) // started_at is a timestamp
+  store.saveTurn('b', '/other', turn('two'))
+  store.saveTurn('c', '/p', turn('three'))
+  store.saveTurn('a', '/p', turn('four')) // more turns don't change it
+  const episode = (project: string, id: string) => store.sessions(project).find(r => r.id === id)?.episode
+  assert.deepEqual([episode('/p', 'a'), episode('/p', 'c'), episode('/other', 'b')], [1, 2, 1])
+})
+
 test('sessions are found by the start of their id, within the project', () => {
   const store = openStore(':memory:')
   store.saveTurn('66101df6-aaaa', '/p', turn('one'))
@@ -104,18 +115,38 @@ test('sessions list newest first with size and branch; rename keeps the new name
   assert.equal(store.sessions('/other')[0].title, 'Other work')
 })
 
-test('a database from before 0.0.5 opens and gets the new session columns', async () => {
+test('a database from before 0.0.5 opens and gets the new session columns, episodes numbered once', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdtempSync } = await import('node:fs')
   const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/rime-`)}/old.db`
   const old = new DatabaseSync(file)
   old.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, project TEXT NOT NULL, started_at TEXT NOT NULL)')
-  old.exec("INSERT INTO sessions VALUES ('x', '/p', '2026-12-10')")
+  old.exec("INSERT INTO sessions VALUES ('x', '/p', '2026-12-10'), ('y', '/p', '2026-12-09'), ('z', '/q', '2026-12-11')")
   old.close()
   const store = openStore(file)
-  store.saveTurn('x', '/p', turn('hi'))
+  for (const id of ['x', 'y', 'z']) store.saveTurn(id, id === 'z' ? '/q' : '/p', turn('hi'))
+  store.saveTurn('new', '/p', turn('hi'))
   store.rename('x', 'Named')
-  assert.equal(store.sessions('/p')[0].title, 'Named')
+  assert.equal(store.sessions('/p').find(r => r.id === 'x')?.title, 'Named')
+  const episodes = (p: string) => Object.fromEntries(store.sessions(p).map(r => [r.id, r.episode]))
+  assert.deepEqual([episodes('/p'), episodes('/q')], [{ new: 3, x: 2, y: 1 }, { z: 1 }]) // y started first
   store.close()
   openStore(file).close() // opening again: the columns exist already
+})
+
+test('episodes are stored per folder; a gap is never filled', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdtempSync } = await import('node:fs')
+  const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/rime-`)}/ep.db`
+  const store = openStore(file)
+  store.saveTurn('a', '/p', turn('one'))
+  store.saveTurn('b', '/p', turn('two'))
+  store.saveTurn('c', '/other', turn('three'))
+  const other = new DatabaseSync(file) // the oldest session of /p goes away (Rime has no delete yet)
+  other.exec("DELETE FROM search; DELETE FROM tool_calls; DELETE FROM turns WHERE session_id = 'a'; DELETE FROM sessions WHERE id = 'a'")
+  other.close()
+  store.saveTurn('d', '/p', turn('four'))
+  store.saveTurn('e', '/p', turn('five'))
+  assert.deepEqual(Object.fromEntries(store.sessions().map(r => [r.id, r.episode])), { b: 2, c: 1, d: 3, e: 4 })
+  store.close()
 })

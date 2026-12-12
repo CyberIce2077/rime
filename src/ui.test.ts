@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bar, cells, highlight, lineAt, selectedText, suggest, wordAt, wrap, type Command } from './ui.ts'
+import { bar, cells, clock, highlight, lineAt, numeral, selectedText, suggest, wordAt, wrap, type Command } from './ui.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
   assert.deepEqual(wrap('abcdefg', 3), ['abc', 'def', 'g'])
@@ -30,6 +30,15 @@ test('bar fills its share of cells, clamped to 0–1', () => {
   assert.equal(bar(0.25), '▰▰▱▱▱▱▱▱') // plain: tests don't run in a colour terminal
   assert.equal(bar(2, 4), '▰▰▰▰')
   assert.equal(bar(-1, 3), '▱▱▱')
+})
+
+test('selection in EVA-02 red: the row\'s own colours are left out inside it and restored after', () => {
+  assert.equal(highlight('\x1b[2mab\x1b[38;5;208mcd\x1b[39m', 1, 3, true), '\x1b[2ma\x1b[0;48;5;160;30mbc\x1b[0m\x1b[2m\x1b[38;5;208md\x1b[39m')
+})
+
+test('timer and formal numerals', () => {
+  assert.deepEqual([0, 3420, 61009, 3600000].map(clock), ['00:00.00', '00:03.42', '01:01.00', '60:00.00'])
+  assert.deepEqual([1, 3, 10, 12, 20, 26, 100, 101, 999, 1000, 0].map(numeral), ['壱', '参', '拾', '拾弐', '弐拾', '弐拾陸', '百', '百壱', '玖百玖拾玖', '1000', '0'])
 })
 
 test('selection: reverse video on the selected cells, text joined like a terminal copies it', () => {

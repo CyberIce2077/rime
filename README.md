@@ -4,13 +4,13 @@ A coding CLI that never runs out of context.
 
 The harness owns memory; the model is stateless. Every call is assembled fresh from a small system prompt, a state file (goal, plan, decisions, done/todo), the last few turns, and later, snippets retrieved from the full history. Tool output is capped before the model sees it. The full history stays on disk and is never sent back whole.
 
-## 0.0.10: prototype
+## 0.0.11: prototype
 
 A demo backend with canned replies; no model is called. It shows the context assembly working: what each call sends stays small while the full history grows.
 
 Full screen like Claude Code: the conversation on top, the input pinned to the bottom, the mouse wheel scrolls the conversation. `/` opens the command menu above the input (↑/↓ to pick, Tab to complete, Enter to run, Esc to clear). The only command is `/exit`. Drag to select text (double-click for a word, triple-click for a line, drag past the top or bottom to scroll); letting go copies it to the clipboard. Exiting brings the terminal back exactly as it was.
 
-Orange on black. The line under the input starts with Rime's state (`待機` standby, `審議中` while responding); right-aligned above the input, the context meter shows what the next call sends against the full history.
+Orange on black, with EVA-02 red for what's live. The line under the input starts with Rime's state (`待機` standby, `審議中` and a running timer while responding); right-aligned above the input, `SYNC` shows how much of the history the next call doesn't have to resend. Errors carry a `警告` (warning) badge. Each session is an episode of its folder: resuming one opens with its title card (`第参話` = the folder's third session), and the picker lists sessions by episode.
 
 A project is the folder you start `rime` in, like Claude Code. Everything goes into one SQLite database, `~/.rime/rime.db`: the conversations (saved after each reply, full-text search across sessions and projects), the project memory (decisions and facts every session in the folder sees) and each session's task state (goal, plan, done, todo), with every update kept as history. Nothing lands in the project's repo. On exit Rime prints how to resume.
 

@@ -19,19 +19,38 @@ export const orangeDim = fg(94)
 export const blue = fg(74)
 export const green = fg(78)
 export const red = fg(196)
+export const eva02 = fg(160) // EVA-02 red as text: the sync rate, the response timer, the active picker box
 // A filled badge: bold text (black unless given) on a colour, like the panels' state fills.
 const fill = (n: number, text = '30') => (s: string) => (colors ? `\x1b[48;5;${n};${text};1m${s}\x1b[22;39;49m` : s)
 export const onBlue = fill(74)
+export const alert = fill(196, '38;5;231') // white on red: the 警告 (warning) badge on errors
 
 // KEY:VALUE readouts like the panels' CODE:263 / FILE:MAGI_SYS: orange keys, dim values, two spaces apart.
 export const telemetry = (pairs: [string, string | number][]) => pairs.map(([key, value]) => orange(`${key}:`) + styleText('dim', `${value}`)).join('  ')
 export const onRed = fill(160) // EVA-02 red: the logo
 export const eye = fill(160, '38;5;78') // green on red: EVA-02's eyes in the logo
 
-// A meter like the panels' progress bar: orange cells for the fraction, dim orange for the rest.
-export const bar = (fraction: number, n = 8) => {
+// A meter like the panels' progress bar: coloured cells (orange unless given) for the fraction, dim orange
+// for the rest.
+export const bar = (fraction: number, n = 8, color = orange) => {
   const on = Math.round(Math.min(1, Math.max(0, fraction)) * n)
-  return orange('▰'.repeat(on)) + orangeDim('▱'.repeat(n - on))
+  return color('▰'.repeat(on)) + orangeDim('▱'.repeat(n - on))
+}
+
+// "00:03.42": minutes, seconds, hundredths, like EVA's internal-power countdown (this one counts up).
+export const clock = (ms: number) => {
+  const cs = Math.floor(ms / 10)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(Math.floor(cs / 6000))}:${pad(Math.floor(cs / 100) % 60)}.${pad(cs % 100)}`
+}
+
+// Formal kanji numerals, as in the episode titles: 1 → 壱, 3 → 参, 12 → 拾弐, 26 → 弐拾陸. Digits past 999.
+export function numeral(n: number) {
+  if (n < 1 || n > 999 || !Number.isInteger(n)) return String(n)
+  const d = ['', '壱', '弐', '参', '肆', '伍', '陸', '漆', '捌', '玖']
+  const h = Math.floor(n / 100)
+  const t = Math.floor(n / 10) % 10
+  return (h ? (h > 1 ? d[h] : '') + '百' : '') + (t ? (t > 1 ? d[t] : '') + '拾' : '') + d[n % 10]
 }
 
 // SGR mouse report: button;column;row, M = press or drag, m = release. Button 0 = left, +32 = dragging,
@@ -86,27 +105,31 @@ export function wrap(line: string, w: number): string[] {
 export type Point = { row: number; col: number }
 const ordered = (a: Point, b: Point) => (a.row < b.row || (a.row === b.row && a.col <= b.col) ? [a, b] : [b, a])
 
-// Cells [from, to) of a styled row in reverse video, the way terminals show a selection.
-export function highlight(row: string, from: number, to: number) {
+// Cells [from, to) of a styled row marked as selected: black on EVA-02 red, the row's own colours left out
+// inside the selection and restored after it. Without colours: reverse video, as terminals do.
+export function highlight(row: string, from: number, to: number, red = colors) {
+  const [start, end] = red ? ['\x1b[0;48;5;160;30m', '\x1b[0m'] : ['\x1b[7m', '\x1b[27m']
   let text = ''
+  let style = '' // the row's codes so far, replayed after the selection
   let cell = 0
   let on = false
   for (let i = 0; i < row.length; ) {
     ANSI.lastIndex = i
     const m = ANSI.exec(row)
     if (m) {
-      text += m[0]
+      style += m[0]
+      if (!on || !red) text += m[0]
       i += m[0].length
       continue
     }
     const ch = String.fromCodePoint(row.codePointAt(i)!)
-    if (!on && cell >= from && cell < to) (text += '\x1b[7m'), (on = true)
-    if (on && cell >= to) (text += '\x1b[27m'), (on = false)
+    if (!on && cell >= from && cell < to) (text += start), (on = true)
+    if (on && cell >= to) (text += end + (red ? style : '')), (on = false)
     text += ch
     i += ch.length
     cell += width1(ch)
   }
-  return on ? text + '\x1b[27m' : text
+  return on ? text + end + (red ? style : '') : text
 }
 
 // The text between two points, like a terminal copies it: rows that are wraps of one line join without a
@@ -204,6 +227,8 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
   let selected = 0
   let scroll = 0 // rows scrolled up from the bottom
   let busy = false
+  let busySince = 0 // when the reply started: the timer in the hint line
+  let ticker: NodeJS.Timeout | undefined
   let status = '' // what runs in the background (the search model), after the hint; coloured by the caller
   let statusTimer: NodeJS.Timeout | undefined
   let corner = '' // right-aligned above the input, where Claude Code shows the effort (the context meter)
@@ -241,7 +266,7 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     if (right) live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
-    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('dim', 'responding…')}` : `${orangeDim(' 待機 ')} ${styleText('dim', 'standby · / for commands')}`
+    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', 'responding…')}` : `${orangeDim(' 待機 ')} ${styleText('dim', 'standby · / for commands')}`
     live.push(rule, ...wrap(`${orange('❯')} ${input}`, w), rule, ` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`)
 
     const body: string[] = []
@@ -289,11 +314,14 @@ export function startUI(commands: Command[], onSubmit: (line: string) => Promise
     set('')
     scroll = 0
     busy = true
+    busySince = Date.now()
+    ticker = setInterval(render, 100) // the timer ticks; redraws stay at 10 a second
     write(echo(line))
     try {
       await onSubmit(line)
     } finally {
       busy = false
+      clearInterval(ticker)
       render()
     }
   }

@@ -13,7 +13,7 @@ test('relative times and sizes read like Claude Code', () => {
 })
 
 test('search matches every word in the title, branch or folder', () => {
-  const row = (title: string, branch: string | null, project: string) => ({ id: title, title, branch, project, updated: '', turns: 1, bytes: 1 })
+  const row = (title: string, branch: string | null, project: string) => ({ id: title, title, branch, project, updated: '', turns: 1, bytes: 1, episode: 1 })
   const rows = [row('DECISIONS.md status build', 'main', '/p/rime'), row('Teams chat', 'bg', '/w/assistant')]
   assert.deepEqual(matches(rows, 'status RIME').map(r => r.id), ['DECISIONS.md status build'])
   assert.deepEqual(matches(rows, 'bg').map(r => r.id), ['Teams chat'])

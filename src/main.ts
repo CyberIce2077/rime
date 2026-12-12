@@ -13,14 +13,14 @@ import { styleText } from 'node:util'
 import { assemble, cap, fullHistory, tokens, type ToolCall, type Turn } from './context.ts'
 import { demoReply, type Reply } from './demo.ts'
 import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
-import { pickSession } from './picker.ts'
+import { pickSession, titleCard } from './picker.ts'
 import { hitLine, openStore } from './store.ts'
-import { bar, blue, echo, eye, green, onRed, orange, red, startUI, telemetry, type Command } from './ui.ts'
+import { alert, bar, blue, echo, eva02, eye, green, onRed, orange, red, startUI, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.10'
+const VERSION = '0.0.11'
 const project = process.cwd()
 const home = homedir()
 const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project // as shown
@@ -66,11 +66,12 @@ if (args[0] === '--resume') {
   resumed = resumeId ? (ids.length === 1 ? store.load(project, ids[0]) : undefined) : store.load(project)
   if (!resumed) {
     console.error(
-      red(
-        ids.length > 1 ? `${resumeId} matches more than one session in ${folder}; type more of the id.`
-        : resumeId ? `No session ${resumeId} in ${folder}. A session is saved with its first message.`
-        : `No session to resume in ${folder}.`,
-      ),
+      `${alert(' 警告 ')} ` +
+        red(
+          ids.length > 1 ? `${resumeId} matches more than one session in ${folder}; type more of the id.`
+          : resumeId ? `No session ${resumeId} in ${folder}. A session is saved with its first message.`
+          : `No session to resume in ${folder}.`,
+        ),
     )
     process.exit(1)
   }
@@ -92,11 +93,12 @@ function meter() {
 }
 
 // Right-aligned above the input: what the next call sends against the full history.
+// Right-aligned above the input, the sync rate: the share of the history the next call doesn't resend, in
+// EVA-02 red (a full bar = Rime doing its job). The exact numbers are in the line under each reply.
 function showContext() {
   if (!turns.length) return
-  const sent = assemble(memory, state, turns).prompt
-  const full = fullHistory(turns)
-  ui.corner(`${orange('CONTEXT')} ${bar(tokens(sent) / tokens(full))} ${dim(`${k(sent)} / ${k(full)}`)}`)
+  const sync = Math.max(0, 1 - tokens(assemble(memory, state, turns).prompt) / tokens(fullHistory(turns)))
+  ui.corner(`${orange('SYNC')} ${bar(sync, 8, eva02)} ${styleText('bold', eva02(`${(sync * 100).toFixed(1)}%`))}`)
 }
 
 // Embed every turn that isn't yet: a new one right after it's saved, then old ones (backfill). Progress
@@ -164,7 +166,7 @@ async function recall(query: string): Promise<Reply> {
 async function handle(line: string) {
   if (line.startsWith('/')) {
     const c = commands.find(c => c.name === line.split(' ')[0])
-    return c ? c.run() : ui.write(`${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
+    return c ? c.run() : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
   }
   const query = line.match(/^recall\b:?\s*(.+)/i)?.[1]
   const r = query ? await recall(query) : demoReply(line, memory, state)
@@ -208,8 +210,16 @@ const header = () =>
     ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
     ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'DEMO'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
+    '',
+    // 起動 (boot): what Rime checked on start. The search model is READY once on disk (it loads on first use).
+    ` ${orange('起動')} ${dim('BOOT')}   ${dim('DATABASE ···')} ${green('OK')}   ${dim('SEARCH MODEL ···')} ${
+      !store.vectors ? dim('OFF') : downloading ? blue('DOWNLOADING') : vectors ? green('READY') : red('MISSING')
+    }   ${dim('BACKEND ···')} ${orange('DEMO')}`,
   ].join('\n') + '\n\n'
 ui.header(header())
+
+// A resumed session opens with a title card, like an episode's: 第参話 = this folder's 3rd session.
+if (resumed) ui.write(`${titleCard(store.sessions(project).find(r => r.id === id)!, (process.stdout.columns || 80) - 1)}\n\n`)
 ui.write(transcript(turns))
 if (turns.length) ui.write(`${meter()}\n\n`)
 showContext()

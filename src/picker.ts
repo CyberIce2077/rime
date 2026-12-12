@@ -6,7 +6,7 @@ import { emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { styleText } from 'node:util'
 import type { SessionRow } from './store.ts'
-import { feed, orange, orangeDim, telemetry, wrap } from './ui.ts'
+import { cells, eva02, feed, numeral, orange, orangeDim, telemetry, wrap } from './ui.ts'
 
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
 export type PickerOptions = {
@@ -17,8 +17,8 @@ export type PickerOptions = {
   preview: (r: SessionRow) => string // the conversation as Rime shows it
 }
 
-// The main window's palette (ui.ts): orange for what's selected or active, dim orange for rules and the
-// idle box, dim for details and hints.
+// The main window's palette (ui.ts): orange for the selected session, EVA-02 red for the box you type in,
+// dim orange for rules and the idle box, dim for details and hints.
 const accent = orange
 const gray = (s: string) => styleText('dim', s)
 const bold = (s: string) => `\x1b[1m${s}\x1b[22m`
@@ -59,6 +59,17 @@ export function columns(rows: string[][], right = -1) {
 
 const fit = (s: string, w: number) => (s.length > w ? s.slice(0, Math.max(0, w - 1)) + '…' : s)
 
+// 第参話: the session's episode number in formal numerals.
+const episodeName = (r: SessionRow) => `第${numeral(r.episode)}話`
+
+// The card a session opens with (resumed, or previewed here), like an episode's title card: the episode
+// number and title between double rules, then EPISODE nn · time ago · messages · branch.
+export function titleCard(r: SessionRow, w: number) {
+  const line = orangeDim('═'.repeat(Math.min(58, w)))
+  const meta = [`EPISODE ${String(r.episode).padStart(2, '0')}`, ago(r.updated), `${r.turns * 2} messages`, r.branch].filter(Boolean).join(' · ')
+  return [line, ` ${bold(orange(episodeName(r)))}   ${bold(fit(r.title.split('\n')[0], 48))}`, ` ${gray(meta)}`, line].join('\n')
+}
+
 // Sessions matching every word typed, in their title, branch or folder.
 export const matches = (rows: SessionRow[], query: string) => {
   const q = query.toLowerCase().split(/\s+/).filter(Boolean)
@@ -96,7 +107,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
 
     if (mode === 'preview') {
       const r = list[sel]
-      const body = o.preview(r).split('\n').flatMap(l => wrap(l, w))
+      const body = `${titleCard(r, w)}\n\n${o.preview(r)}`.split('\n').flatMap(l => wrap(l, w))
       const space = Math.max(1, h - 3)
       scroll = Math.min(scroll, Math.max(0, body.length - space))
       const end = body.length - scroll
@@ -118,14 +129,14 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       ]
       const hint = words(footer.filter(Boolean).join(' · '), w - 2).map(l => `  ${gray(italic(l))}`)
       const cap = Math.max(1, Math.floor((h - 10 - hint.length + 1) / 3)) // 3 rows per session
-      screen.push(`  ${bold('RESUME SESSION')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
+      screen.push(`  ${orange('再開')} ${bold('RESUME SESSION')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
       const searching = mode === 'list' && focus === 'search'
-      screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? accent : orangeDim, bw))
+      screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? eva02 : orangeDim, bw))
       if (searching) cursor = [5, 7 + Math.min(query.length, bw - 6)]
 
       if (mode === 'rename') {
         const r = list[sel]
-        screen.push('', `  ${bold('NEW SESSION NAME')}`, ...box(name ? fit(name, bw - 4) : gray(fit(r.title.split('\n')[0], bw - 4)), accent, bw), '', `  ${gray(italic('Enter to save · Esc to cancel'))}`)
+        screen.push('', `  ${orange('改名')} ${bold('NEW SESSION NAME')}`, ...box(name ? fit(name, bw - 4) : gray(fit(r.title.split('\n')[0], bw - 4)), eva02, bw), '', `  ${gray(italic('Enter to save · Esc to cancel'))}`)
         cursor = [10, 5 + Math.min(name.length, bw - 4)]
       } else {
         // What the list shows, as KEY:VALUE: the project (unless all projects) and the branch filter.
@@ -134,11 +145,19 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
         screen.push(`    ${telemetry(filter)}`, '')
         top = Math.min(Math.max(top, sel - cap + 1), sel)
         // column widths from the whole list, so they don't shift while scrolling
-        const metas = columns(list.map(r => [ago(r.updated), r.branch ?? '', size(r.bytes), all ? r.project : '']), 2)
+        const metas = columns(list.map(r => [`EPISODE ${String(r.episode).padStart(2, '0')}`, ago(r.updated), r.branch ?? '', size(r.bytes), all ? r.project : '']), 3)
+        // Each title after its episode (第参話), the episodes padded to one width so the titles line up.
+        const ew = Math.max(0, ...list.map(r => cells(episodeName(r))))
         for (const [i, r] of list.slice(top, top + cap).entries()) {
           const on = top + i === sel
-          const title = fit(r.title.split('\n')[0], w - 4)
-          screen.push(on ? `  ${searching ? gray('❯') : accent('❯')} ${searching ? title : accent(title)}` : `    ${title}`, `    ${gray(fit(metas[top + i], w - 4))}`, '')
+          const ep = episodeName(r) + ' '.repeat(ew - cells(episodeName(r)))
+          const title = fit(r.title.split('\n')[0], w - 6 - ew)
+          const lit = on && !searching // the selected session, unless you're typing in the search box
+          screen.push(
+            `  ${lit ? accent('❯') : on ? gray('❯') : ' '} ${lit ? bold(orange(ep)) : orangeDim(ep)}  ${lit ? accent(title) : title}`,
+            `    ${gray(fit(metas[top + i], w - 4))}`,
+            '',
+          )
         }
         if (!list.length) screen.push(`    ${gray(query ? 'No matching sessions' : 'No sessions yet')}`, '')
         const more = list.length - top - cap

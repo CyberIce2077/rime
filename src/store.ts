@@ -9,7 +9,8 @@ import type { Turn } from './context.ts'
 
 export type Session = { id: string; turns: Turn[] }
 type ToolRow = Turn['tools'][number]
-export type SessionRow = { id: string; project: string; branch: string | null; title: string; updated: string; turns: number; bytes: number }
+// episode: the session's number in its folder, oldest first, stored when it's saved (3 = the title card's 第参話)
+export type SessionRow = { id: string; project: string; branch: string | null; title: string; updated: string; turns: number; bytes: number; episode: number }
 export type Hit = { project: string; session: string; turn: number; date: string; title: string; snippet: string }
 
 // One short line per hit (~30 tokens), what the model reads when choosing which turn to open.
@@ -50,12 +51,21 @@ export function openStore(file: string) {
     CREATE TABLE IF NOT EXISTS pieces (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id), model TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS pieces_turn ON pieces(turn_id);
   `)
-  // Added in 0.0.5 for the resume picker; ALTER for databases made before (fails harmlessly once done).
-  for (const column of ['name TEXT', 'branch TEXT']) {
+  // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11); ALTER for databases made before
+  // (fails harmlessly once done).
+  for (const column of ['name TEXT', 'branch TEXT', 'episode INTEGER']) {
     try {
       db.exec(`ALTER TABLE sessions ADD COLUMN ${column}`)
     } catch {}
   }
+  // episode: the session's number in its folder (3 = 第参話), set when it's saved. Sessions from before the
+  // column are numbered once, oldest first. Each number appears once per folder (the index makes sure).
+  db.exec(`
+    UPDATE sessions SET episode = (SELECT count(*) FROM sessions e WHERE e.project = sessions.project
+                                   AND (e.started_at, e.id) <= (sessions.started_at, sessions.id))
+    WHERE episode IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS sessions_episode ON sessions(project, episode);
+  `)
   if (vectors) db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS vectors USING vec0(project TEXT PARTITION KEY, embedding int8[384] distance_metric=cosine)')
 
   // session null = the project's memory; a session id = that session's task state.
@@ -74,7 +84,9 @@ export function openStore(file: string) {
     const now = new Date().toISOString()
     db.exec('BEGIN')
     try {
-      db.prepare('INSERT OR IGNORE INTO sessions (id, project, started_at, branch) VALUES (?, ?, ?, ?)').run(sessionId, project, now, branch ?? null)
+      // the folder's next episode: one past its highest (a gap left by a deleted session stays a gap)
+      db.prepare(`INSERT OR IGNORE INTO sessions (id, project, started_at, branch, episode)
+                  VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(max(episode), 0) + 1 FROM sessions WHERE project = ?2))`).run(sessionId, project, now, branch ?? null)
       const n = (db.prepare('SELECT count(*) AS c FROM turns WHERE session_id = ?').get(sessionId) as { c: number }).c + 1
       const turnId = db
         .prepare('INSERT INTO turns (session_id, n, user, reply, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -125,6 +137,7 @@ export function openStore(file: string) {
       .prepare(
         `SELECT s.id, s.project, s.branch, coalesce(s.name, (SELECT user FROM turns WHERE session_id = s.id AND n = 1)) AS title,
                 max(t.created_at) AS updated, count(*) AS turns,
+                s.episode,
                 sum(length(CAST(t.user AS BLOB)) + length(CAST(t.reply AS BLOB)) +
                     coalesce((SELECT sum(length(CAST(input AS BLOB)) + length(CAST(output AS BLOB))) FROM tool_calls WHERE turn_id = t.id), 0)) AS bytes
          FROM sessions s JOIN turns t ON t.session_id = s.id
