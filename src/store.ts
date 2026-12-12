@@ -150,11 +150,6 @@ export function openStore(file: string) {
       .map(r => ({ ...r })) as SessionRow[]
   }
 
-  // The project's latest messages, oldest first: what ↑ in the input steps back through.
-  const prompts = (project: string, limit = 100) =>
-    (db.prepare(`SELECT user FROM (SELECT t.id, t.user FROM turns t JOIN sessions s ON s.id = t.session_id
-                 WHERE s.project = ? ORDER BY t.id DESC LIMIT ?) ORDER BY id`).all(project, limit) as { user: string }[]).map(r => r.user)
-
   const rename = (id: string, name: string) => void db.prepare('UPDATE sessions SET name = ? WHERE id = ?').run(name, id)
 
   // Turns not embedded yet, newest first (a new turn before the backfill), as the texts to embed.
@@ -236,5 +231,5 @@ export function openStore(file: string) {
       })
   }
 
-  return { saveTurn, matching, load, sessions, prompts, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
+  return { saveTurn, matching, load, sessions, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
 }

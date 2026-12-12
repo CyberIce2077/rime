@@ -511,11 +511,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
-    const hint = asking ? '← → to choose · enter to confirm · esc to deny' : 'responding… · esc to interrupt'
+    const hint = asking ? 'awaiting decision' : 'responding… · esc to interrupt'
     const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exitArmed ? 'Press Ctrl-C again to exit' : 'standby · / for commands')}`
     if (asking) {
       // The permission prompt takes the input box's place, between double rules (docs/DESIGN.md).
-      const title = `${orangeDim('══')} ${orange('提訴')} ${styleText('bold', 'REQUEST')} `
+      // Keys in the title like 履歴 HISTORY 15/15 (↑↓) in the input's top rule (asked for 2026-12-12).
+      const title = `${orangeDim('═══')} ${orange('提訴')} ${styleText('bold', 'REQUEST')} ${styleText('dim', '(←→ ENTER ESC)')} `
       const option = (on: boolean, text: string) => (on ? orange(`❯ ${text}`) : styleText('dim', `  ${text}`))
       live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...wrap(`${orange(asking.name.toUpperCase())}  ${asking.detail}`, w))
       live.push(`${option(asking.yes, '承認 approve')}    ${option(!asking.yes, '否決 deny')}`, orangeDim('═'.repeat(w)))

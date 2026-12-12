@@ -238,7 +238,7 @@ async function handle(line: string, images: Image[] = []) {
 // Like Claude Code: after exiting, say how to come back to this conversation.
 const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`rime --resume ${id}`)}\n` : '')
 
-const ui = startUI(commands, handle, farewell, () => abort?.abort(), store.prompts(project))
+const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
 // First run (or the model was deleted): fetch it in the background; search is keywords only until it lands.
 // Offline or failed: try again next start.
 downloading = store.vectors && !vectors
