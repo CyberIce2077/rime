@@ -1,6 +1,8 @@
 import { test } from 'node:test'
+import { stripVTControlCharacters } from 'node:util'
 import assert from 'node:assert/strict'
-import { bar, boxRows, cells, historyLabel, markdown, renderMarkdown, jumpLabel, headline, stepRow, took, wordWrap, workBlock, clock, expand, highlight, inputSpan, lineAt, lineMove, numeral, pill, selectedText, suggest, wordAt, wordStart, wrap, type Command } from './ui.ts'
+import { bar, boxRows, missingBlanks, requestRows, cells, historyLabel, markdown, renderMarkdown, jumpLabel, headline, stepRow, took, wordWrap, workBlock, clock, expand, highlight, inputSpan, lineAt, lineMove, numeral, pill, selectedText, suggest, wordAt, wordEnd, wordStart, wrap, settler, type Command } from './ui.ts'
+import type { Activity } from './claude.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
   assert.deepEqual(wrap('abcdefg', 3), ['abc', 'def', 'g'])
@@ -38,7 +40,7 @@ test('selection in EVA-02 red: the row\'s own colours are left out inside it and
 
 test('timer and formal numerals', () => {
   assert.deepEqual([0, 3420, 61009, 3600000].map(clock), ['00:00.00', '00:03.42', '01:01.00', '60:00.00'])
-  assert.deepEqual([1, 3, 10, 12, 20, 26, 100, 101, 999, 1000, 0].map(numeral), ['壱', '参', '拾', '拾弐', '弐拾', '弐拾陸', '百', '百壱', '玖百玖拾玖', '1000', '0'])
+  assert.deepEqual([1, 3, 10, 12, 20, 26, 100, 101, 999, 1000, 0].map(numeral), ['壱', '参', '拾', '拾弐', '弐拾', '弐拾陸', '百', '百壱', '玖百玖拾玖', '1000', '零']) // 0: Rime's own step before Claude's (第零段)
 })
 
 test('selection: reverse video on the selected cells, text joined like a terminal copies it', () => {
@@ -83,6 +85,10 @@ test('Alt+Backspace deletes the word before the cursor, or a whole placeholder',
   assert.equal(wordStart('git commit', 10), 4)
   assert.equal(wordStart('git commit', 3), 0)
   assert.equal(wordStart('fix [Pasted text #1 +70 lines]', 30), 4)
+  assert.equal(wordEnd('git commit -m', 0), 3)
+  assert.equal(wordEnd('git commit -m', 3), 10)
+  assert.equal(wordEnd('git', 3), 3)
+  assert.equal(wordEnd('fix [Pasted text #1 +70 lines] now', 3), 30)
 })
 
 test('a selection in the input box maps to the text under it', () => {
@@ -154,4 +160,41 @@ test('markdown (M4): bold, code chips, panel headings, code blocks behind a gutt
   assert.equal(plain(md.line('done **now**')), 'done now')
   assert.equal(plain(renderMarkdown('# Hi\n```\na\n```\nb')), '▍HI\n  │ a\nb')
   assert.equal(plain(historyLabel(9, 12)), '履歴 HISTORY 9/12 (↑↓)')
+})
+
+test('a multi-line request is split at newlines, tabs made spaces, and capped with its end kept', () => {
+  const plain = (rows: string[]) => rows.map(r => stripVTControlCharacters(r))
+  const cmd = "cd /tmp && python3 - <<'EOF'\nprint(1)\n\tprint(2)\nEOF\nsleep 20"
+  assert.deepEqual(plain(requestRows('bash', cmd, 80, 10)), ["BASH  cd /tmp && python3 - <<'EOF'", 'print(1)', '  print(2)', 'EOF', 'sleep 20'])
+  assert.ok(requestRows('bash', cmd, 80, 10).every(r => !r.includes('\n') && !r.includes('\t')))
+  const long = Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n')
+  assert.deepEqual(plain(requestRows('bash', long, 80, 6)), ['BASH  line 0', 'line 1', 'line 2', '[… 25 more lines …]', 'line 28', 'line 29'])
+})
+
+test('wrap turns tabs into two spaces and drops carriage returns', () => {
+  assert.deepEqual(wrap('\tfunc main() {\r', 80), ['  func main() {'])
+  assert.deepEqual(wrap('ab\tcd', 3), ['ab ', ' cd']) // the tab counts as the 2 cells it now takes
+})
+
+test('missingBlanks: rows end with at least two blank ones', () => {
+  assert.equal(missingBlanks(['reply', 'IN:1k']), 2)
+  assert.equal(missingBlanks(['reply', 'IN:1k', '']), 1) // after a reply or a resumed transcript
+  assert.equal(missingBlanks(['reply', '', '\x1b[0m ']), 0) // styled blanks count as blank
+  assert.equal(missingBlanks(['', '', '', '']), 0)
+  assert.equal(missingBlanks([]), 2)
+})
+
+test('the step row switches phase only once the new phase lasts 150 ms', () => {
+  const s = settler()
+  const a = (phase: Activity['phase'], tool?: string, thought?: string): Activity => ({ phase, tool, thought, since: 0, step: 1, out: 0 })
+  s.set(a('thinking'), 1, 0)
+  assert.equal(s.get(100).a, undefined) // still connecting
+  assert.equal(s.get(150).a?.phase, 'thinking')
+  s.set(a('thinking', undefined, 'more'), 1, 160)
+  assert.equal(s.get(160).a?.thought, 'more') // same phase: at once
+  s.set(a('writing'), 1, 200)
+  s.set(a('calling', 'bash'), 1, 210)
+  s.set(a('running', 'bash'), 1, 220)
+  assert.equal(s.get(300).a?.phase, 'thinking') // the flips never show
+  assert.equal(s.get(370).a?.phase, 'running')
 })

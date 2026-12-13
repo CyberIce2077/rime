@@ -5,16 +5,24 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { getLoadablePath } from 'sqlite-vec'
-import type { Turn } from './context.ts'
+import { cap, during, type Related, type Turn } from './context.ts'
 
 export type Session = { id: string; turns: Turn[] }
 type ToolRow = Turn['tools'][number]
 // episode: the session's number in its folder, oldest first, stored when it's saved (3 = the title card's 第参話)
 export type SessionRow = { id: string; project: string; branch: string | null; title: string; updated: string; turns: number; bytes: number; episode: number }
-export type Hit = { project: string; session: string; turn: number; date: string; title: string; snippet: string }
+// id: the turn's handle (`open turn <id>`); turn: its number in the session.
+export type Hit = { id: number; project: string; session: string; turn: number; date: string; title: string; snippet: string }
 
 // One short line per hit (~30 tokens), what the model reads when choosing which turn to open.
-export const hitLine = (h: Hit) => `${h.date} · "${h.title.length > 40 ? h.title.slice(0, 39) + '…' : h.title}" · turn ${h.turn} · ${h.snippet.replace(/\s+/g, ' ')}`
+export const hitLine = (h: Hit) => `${h.date} · "${h.title.length > 40 ? h.title.slice(0, 39) + '…' : h.title}" · turn ${h.id} · ${h.snippet.replace(/\s+/g, ' ')}`
+
+// Automatic retrieval's relevance gate without a model (test round 2026-12-12, DECISIONS.md): a turn is a
+// candidate when its best cosine + 0.01 × its bm25 passes the cut. Scores per turn (the FTS row is the whole turn).
+// cut: alone (≈34/40 answerable through, noise on ≈6–13/40 no-answer); loose: in front of the reranker, which
+// removes the noise, so more answers get through (a message with instructions in it scores lower).
+export const GATE = { bm25: 0.01, cut: 0.72, loose: 0.66 }
+export const gateScore = (c: { cos: number; bm: number }) => c.cos + GATE.bm25 * c.bm
 
 // Common words left out of keyword queries (they match nearly everything).
 const STOP = new Set('a an the and or of to in on for with is are was were be been it this that what which when where who why how did do does we i you our my me us at by from as about into than then so if not no can could should would will just'.split(' '))
@@ -53,7 +61,7 @@ export function openStore(file: string) {
   `)
   // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11) and for real token counts (turns.tokens:
   // what the turn added to the context, from Claude); ALTER for databases made before (fails harmlessly once done).
-  for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT']) {
+  for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT', 'turns ADD COLUMN usage TEXT', 'turns ADD COLUMN summary TEXT', 'turns ADD COLUMN meter TEXT']) {
     try {
       db.exec(`ALTER TABLE ${column}`)
     } catch {}
@@ -79,7 +87,8 @@ export function openStore(file: string) {
     )?.text ?? ''
 
   // Save one turn; the session row is created with its first turn, so empty sessions leave nothing behind.
-  // branch: the git branch the session started on, shown by the resume picker.
+  // branch: the git branch the session started on, shown by the resume picker. The turn and its tool calls
+  // get their ids (handles) set, so the last turns can name them right away.
   function saveTurn(sessionId: string, project: string, turn: Turn, branch?: string) {
     const now = new Date().toISOString()
     db.exec('BEGIN')
@@ -89,18 +98,35 @@ export function openStore(file: string) {
                   VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(max(episode), 0) + 1 FROM sessions WHERE project = ?2))`).run(sessionId, project, now, branch ?? null)
       const n = (db.prepare('SELECT count(*) AS c FROM turns WHERE session_id = ?').get(sessionId) as { c: number }).c + 1
       const turnId = db
-        .prepare('INSERT INTO turns (session_id, n, user, reply, created_at, tokens, steps) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(sessionId, n, turn.user, turn.reply, now, turn.tokens ?? null, turn.steps?.length ? JSON.stringify(turn.steps) : null).lastInsertRowid
+        .prepare('INSERT INTO turns (session_id, n, user, reply, created_at, tokens, steps, usage, meter) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(sessionId, n, turn.user, turn.reply, now, turn.tokens ?? null, turn.steps?.length ? JSON.stringify(turn.steps) : null, turn.usage ? JSON.stringify(turn.usage) : null, turn.meter ? JSON.stringify(turn.meter) : null).lastInsertRowid
       const call = db.prepare('INSERT INTO tool_calls (turn_id, name, input, output) VALUES (?, ?, ?, ?)')
-      for (const t of turn.tools) call.run(turnId, t.name, t.input, t.output)
+      const ids = turn.tools.map(t => Number(call.run(turnId, t.name, t.input, t.output).lastInsertRowid))
       // Thinking summaries are searchable too (recall can find what Claude was weighing).
-      const text = [turn.user, turn.reply, ...turn.tools.flatMap(t => [t.input, t.output]), ...(turn.steps ?? []).flatMap(s => s.thought ?? [])].join('\n')
+      const text = [turn.user, turn.reply, ...turn.tools.flatMap(t => [t.input, t.output]), ...(turn.steps ?? []).flatMap(s => s.thought ?? s.said ?? [])].join('\n')
       db.prepare('INSERT INTO search (text, turn_id) VALUES (?, ?)').run(text, turnId)
       db.exec('COMMIT')
+      turn.id = Number(turnId)
+      turn.tools.forEach((t, i) => (t.id = ids[i]))
     } catch (e) {
       db.exec('ROLLBACK')
       throw e
     }
+  }
+
+  // A past turn ("turn 12": its message, each tool call with its output capped and handle, the reply) or a
+  // tool output in full ("output 34"); undefined when there's no such handle.
+  function open(handle: string) {
+    const [, kind, id] = handle.match(/^(turn|output) #?(\d+)$/) ?? []
+    if (kind === 'output') {
+      const c = db.prepare('SELECT name, input, output FROM tool_calls WHERE id = ?').get(Number(id)) as ToolRow | undefined
+      return c && `[${c.name} ${c.input}]\n${c.output}`
+    }
+    if (kind !== 'turn') return
+    const t = db.prepare('SELECT user, reply, created_at, steps FROM turns WHERE id = ?').get(Number(id)) as { user: string; reply: string; created_at: string; steps: string | null } | undefined
+    if (!t) return
+    const calls = db.prepare('SELECT id, name, input, output FROM tool_calls WHERE turn_id = ? ORDER BY id').all(Number(id)) as (ToolRow & { id: number })[]
+    return [`turn ${id} · ${t.created_at.slice(0, 10)}`, `user: ${t.user}`, ...during(t.steps ? JSON.parse(t.steps) : []), ...calls.map(c => `[${c.name} ${c.input}] (output ${c.id})\n${cap(c.output, 20, 20, c.id)}`), `assistant: ${t.reply}`].join('\n')
   }
 
   // Ids of the project's sessions that start with prefix, like a short git hash (the header shows 8
@@ -117,18 +143,24 @@ export function openStore(file: string) {
                       WHERE s.project = ? ORDER BY t.id DESC LIMIT 1`).get(project)
     ) as { id: string } | undefined
     if (!row) return undefined
-    const turns = db.prepare('SELECT id, user, reply, tokens, steps FROM turns WHERE session_id = ? ORDER BY n').all(row.id) as {
+    const turns = db.prepare('SELECT id, user, reply, tokens, steps, usage, meter, summary FROM turns WHERE session_id = ? ORDER BY n').all(row.id) as {
       id: number
       user: string
       reply: string
       tokens: number | null
       steps: string | null
+      usage: string | null
+      summary: string | null
+      meter: string | null
     }[]
-    const calls = db.prepare('SELECT name, input, output FROM tool_calls WHERE turn_id = ? ORDER BY id')
+    const calls = db.prepare('SELECT id, name, input, output FROM tool_calls WHERE turn_id = ? ORDER BY id')
     return {
       id: row.id,
       // node:sqlite rows have no prototype; spread them into plain objects
-      turns: turns.map(t => ({ user: t.user, reply: t.reply, tools: calls.all(t.id).map(c => ({ ...c })) as Turn['tools'], ...(t.tokens !== null && { tokens: t.tokens }), ...(t.steps && { steps: JSON.parse(t.steps) }) })),
+      turns: turns.map(t => ({
+        user: t.user, reply: t.reply, tools: calls.all(t.id).map(c => ({ ...c })) as Turn['tools'], id: t.id,
+        ...(t.tokens !== null && { tokens: t.tokens }), ...(t.steps && { steps: JSON.parse(t.steps) }), ...(t.usage && { usage: JSON.parse(t.usage) }), ...(t.meter && { meter: JSON.parse(t.meter) }), ...(t.summary && { summary: t.summary }),
+      })),
     }
   }
 
@@ -149,6 +181,18 @@ export function openStore(file: string) {
       .all(project ?? null, project ?? null)
       .map(r => ({ ...r })) as SessionRow[]
   }
+
+  // One-line turn summaries (the small model, in the background): the session's turns without one, newest
+  // first, as the text to summarize (message, the tools it ran, the end of the reply).
+  function unsummarized(sessionId: string, limit: number) {
+    const turns = db.prepare('SELECT id, user, reply, steps FROM turns WHERE session_id = ? AND summary IS NULL ORDER BY n DESC LIMIT ?').all(sessionId, limit) as { id: number; user: string; reply: string; steps: string | null }[]
+    const calls = db.prepare('SELECT name, input FROM tool_calls WHERE turn_id = ? ORDER BY id')
+    return turns.map(t => {
+      const tools = (calls.all(t.id) as { name: string; input: string }[]).map(c => `${c.name} ${c.input.split('\n')[0].slice(0, 80)}`)
+      return { id: t.id, text: `User: ${[t.user, ...during(t.steps ? JSON.parse(t.steps) : [])].join('\n').slice(0, 1500)}\n\n[tools: ${tools.join('; ') || 'none'}]\n\nAssistant (final reply): ${t.reply.slice(-2500)}` }
+    })
+  }
+  const setSummary = (turnId: number, summary: string) => void db.prepare('UPDATE turns SET summary = ? WHERE id = ?').run(summary, turnId)
 
   const rename = (id: string, name: string) => void db.prepare('UPDATE sessions SET name = ? WHERE id = ?').run(name, id)
 
@@ -186,50 +230,72 @@ export function openStore(file: string) {
     }
   }
 
-  // Hybrid search over messages, replies and tool output, best match first. Basis for the recall tool.
-  // Keywords (FTS5: exact tokens like error codes and paths) and, given the query's vector, meaning
-  // (sqlite-vec: other wordings), merged by weighted reciprocal rank fusion: Σ w / (60 + rank), vectors
-  // ×3, which the embedding tests found best (DECISIONS.md). Each hit carries its date and session title
-  // (the session's first message) so a model can pick cheaply.
-  function search(query: string, project?: string, limit = 10, vector?: Int8Array) {
+  // Hybrid search over messages, replies and tool output, best match first. Basis for the recall tool and
+  // automatic retrieval. Keywords (FTS5: exact tokens like error codes and paths) and, given the query's vector,
+  // meaning (sqlite-vec: other wordings), merged by weighted reciprocal rank fusion: Σ w / (60 + rank), vectors
+  // ×3, which the embedding tests found best (DECISIONS.md). Per turn also its best cosine and bm25 (the gate).
+  function rank(query: string, project?: string, vector?: Int8Array) {
     const words = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].filter(w => w.length > 1 && !STOP.has(w))
     const keyword = words.length
       ? (db
           .prepare(
-            `SELECT search.turn_id AS id, snippet(search, 0, '[', ']', '…', 12) AS snippet
+            `SELECT search.turn_id AS id, snippet(search, 0, '[', ']', '…', 12) AS snippet, bm25(search) AS b
              FROM search JOIN turns t ON t.id = search.turn_id JOIN sessions s ON s.id = t.session_id
              WHERE search MATCH ? AND (? IS NULL OR s.project = ?) ORDER BY rank LIMIT 50`,
           )
-          .all(words.map(w => `"${w}"`).join(' OR '), project ?? null, project ?? null) as { id: number; snippet: string }[])
+          .all(words.map(w => `"${w}"`).join(' OR '), project ?? null, project ?? null) as { id: number; snippet: string; b: number }[])
       : []
     const meaning =
       vector && vectors
         ? (db
             .prepare(
-              `SELECT p.turn_id AS id FROM vectors v JOIN pieces p ON p.id = v.rowid
+              `SELECT p.turn_id AS id, v.distance FROM vectors v JOIN pieces p ON p.id = v.rowid
                WHERE v.embedding MATCH vec_int8(?) AND k = 50 ${project ? 'AND v.project = ?' : ''} ORDER BY v.distance`,
             )
-            .all(...(project ? [vector, project] : [vector])) as { id: number }[])
+            .all(...(project ? [vector, project] : [vector])) as { id: number; distance: number }[])
         : []
     const score = new Map<number, number>()
     const add = (ids: number[], w: number) => [...new Set(ids)].forEach((id, i) => score.set(id, (score.get(id) ?? 0) + w / (61 + i)))
     add(keyword.map(r => r.id), 1)
     add(meaning.map(r => r.id), 3)
-    const snippets = new Map(keyword.map(r => [r.id, r.snippet]))
-    const hit = db.prepare(
-      `SELECT s.project, t.session_id AS session, t.n AS turn, substr(t.created_at, 1, 10) AS date, t.user,
-              (SELECT user FROM turns WHERE session_id = t.session_id AND n = 1) AS title
-       FROM turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = ?`,
-    )
+    const cos = new Map<number, number>(), bm = new Map<number, number>(), snippets = new Map<number, string>()
+    for (const r of meaning.toReversed()) cos.set(r.id, 1 - r.distance) // the best piece's wins
+    for (const r of keyword) bm.set(r.id, -r.b), snippets.set(r.id, r.snippet)
     return [...score.keys()]
       .sort((a, b) => score.get(b)! - score.get(a)!)
+      .map(id => ({ id, cos: cos.get(id) ?? 0, bm: bm.get(id) ?? 0, snippet: snippets.get(id) }))
+  }
+
+  const turnRow = db.prepare(
+    `SELECT s.project, t.session_id AS session, t.n AS turn, substr(t.created_at, 1, 10) AS date, t.user, t.reply,
+            (SELECT user FROM turns WHERE session_id = t.session_id AND n = 1) AS title
+     FROM turns t JOIN sessions s ON s.id = t.session_id WHERE t.id = ?`,
+  )
+  type TurnRow = Omit<Hit, 'id' | 'snippet'> & { user: string; reply: string }
+
+  // Each hit carries its date and session title (the session's first message) so a model can pick cheaply.
+  function search(query: string, project?: string, limit = 10, vector?: Int8Array): Hit[] {
+    return rank(query, project, vector)
       .slice(0, limit)
-      .map(id => {
-        const { user, ...h } = hit.get(id) as Omit<Hit, 'snippet'> & { user: string }
+      .map(({ id, snippet }) => {
+        const { user, reply, ...h } = turnRow.get(id) as TurnRow
         // a hit found by meaning alone has no keyword snippet: show the start of its message instead
-        return { ...h, snippet: snippets.get(id) ?? (user.length > 80 ? user.slice(0, 79) + '…' : user) }
+        return { id, ...h, snippet: snippet ?? (user.length > 80 ? user.slice(0, 79) + '…' : user) }
       })
   }
 
-  return { saveTurn, matching, load, sessions, rename, search, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
+  // Automatic retrieval: this project's turns that pass the gate (cut), best first, at most limit, minus the
+  // ones already in the prompt (exclude: the last turns' ids), with their scores for a re-ranker.
+  function related(query: string, project: string, vector: Int8Array | undefined, exclude: number[] = [], limit = 20, cut = GATE.cut) {
+    const skip = new Set(exclude)
+    return rank(query, project, vector)
+      .filter(c => !skip.has(c.id) && gateScore(c) >= cut)
+      .slice(0, limit)
+      .map(c => {
+        const { date, title, user, reply } = turnRow.get(c.id) as TurnRow
+        return { id: c.id, date, title, user, reply, score: gateScore(c) } satisfies Related & { score: number }
+      })
+  }
+
+  return { saveTurn, open, unsummarized, setSummary, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
 }

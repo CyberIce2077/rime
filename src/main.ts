@@ -10,10 +10,10 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { styleText } from 'node:util'
 import { claudeTurn, type Usage } from './claude.ts'
-import { assemble, cap, historyTokens, message, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
-import { download, embed, hasModel, MODEL, watch, type EmbedderState } from './embed.ts'
+import { assemble, calibrate, cap, historyTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
+import { download, embed, fetchModel, has, hasModel, MODEL, rank, RERANKER, summarize, SUMMARIZER } from './embed.ts'
 import { pickSession, titleCard } from './picker.ts'
-import { hitLine, openStore } from './store.ts'
+import { GATE, hitLine, openStore } from './store.ts'
 import { alert, bar, blue, echo, eva02, eye, green, headline, kanjiFor, onRed, orange, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
@@ -31,10 +31,14 @@ const count = (s: string) => s.split('\n').length
 // LINES: the output's lines; for write, the lines of the file it wrote (its output is "wrote N lines").
 const lines = (t: ToolCall) => Number((t.name === 'write' && t.output.match(/^wrote (\d+) lines$/)?.[1]) || count(t.output))
 // seen: what the model got (later turns see every old output capped like this).
-const toolLine = (t: ToolCall, seen = cap(t.output)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry([['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
+const toolLine = (t: ToolCall, seen = cap(t.output, OLD_LINES, OLD_LINES)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry([['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
 // Saved steps come back as the rows they were (turns from before steps were saved show their tool lines).
-const stepRows = (t: Turn) => t.steps!.map((s, i) => stepRow(i + 1, s.kanji, s.text, s.ms, (process.stdout.columns || 80) - 1, s.failed) + '\n').join('') + '\n'
-const transcript = (ts: Turn[]) => ts.map(t => echo(t.user) + (t.steps?.length ? stepRows(t) : t.tools.map(c => toolLine(c)).join('')) + `${renderMarkdown(t.reply)}\n\n`).join('')
+// Claude's steps count from 1 (第壱段); Rime's own step before them (the history search) is 第零段.
+// A message sent during the turn isn't a step: it shows as the message it was (❯), where Claude got it.
+const isStep = (s: Step) => !s.pre && !s.said
+const stepNumber = (steps: Step[], i: number) => (steps[i].pre ? 0 : steps.slice(0, i + 1).filter(isStep).length)
+const stepRows = (t: Turn) => t.steps!.map((s, i) => s.said ? `\n${echo(s.text)}` : stepRow(stepNumber(t.steps!, i), s.kanji, s.text, s.ms, (process.stdout.columns || 80) - 1, s.failed) + '\n').join('') + '\n'
+const transcript = (ts: Turn[]) => ts.map(t => echo(t.user) + (t.steps?.length ? stepRows(t) : t.tools.map(c => toolLine(c)).join('')) + `${renderMarkdown(t.reply)}\n\n${stats(t)}`).join('')
 
 let branch: string | undefined // the git branch, shown and filtered by in the resume picker
 try {
@@ -89,39 +93,55 @@ let state = store.getState(project, id) // this session's task state
 const kn = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
 const k = (s: string) => kn(tokens(s))
 // What the turn really cost, from Claude: input over all steps (and how much of it came from the cache).
-const used = (u: Usage) => `${telemetry([['IN', kn(u.input)], ['CACHED', kn(u.cached)], ['OUT', kn(u.output)], ['STEPS', u.steps]])}\n`
+const used = (u: Pick<Usage, 'input' | 'cached' | 'output' | 'steps'>) => `${telemetry([['IN', kn(u.input)], ['CACHED', kn(u.cached)], ['OUT', kn(u.output)], ['STEPS', u.steps]])}\n`
+// Under each reply, live and when resumed: what the turn cost, then what the next call sends. Turns saved before
+// the sizes line was (2026-12-13) show only the cost line.
+const stats = (t: Turn) => {
+  const rows = [t.usage && used(t.usage).trimEnd(), t.meter?.map(g => telemetry(g)).join(dim('  //  '))].filter(Boolean)
+  return rows.length ? `${rows.join('\n')}\n\n` : ''
+}
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [{ name: '/exit', desc: 'Exit Rime', run: () => ui.close() }]
 
 // The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
-// schemas): measured from Claude as the first step's input minus Rime's message. Until the first call measures
-// it, the usual size (2.2k, measured 2026-12-12), so the sync rate shows from the start. It doesn't change
-// between calls, but Rime's own part is estimated (chars ÷ 4, low for code), so a call with a lot of code made
-// it look bigger: the lowest measurement of the run is kept.
+// schemas): ~2.2k (measured 2026-12-13), so the sync rate shows from the start. After each call, Claude's real
+// count of the first step corrects the estimates: a big message sets the characters per token, a small one
+// (mostly the fixed part) the fixed part.
 let fixed = 2200
-let measured = false
+let recalled = 0 // tokens of relevant history the last call carried (automatic retrieval)
 
 // What the next call sends (the fixed part + project memory + task state + last turns) against what an
 // append-only agent would carry by now (the fixed part + every turn in full, real counts where Claude gave them).
 function sizes() {
   const { parts, kept } = assemble(memory, state, turns)
-  const sends = fixed + tokens(message(memory, state, turns, ''))
+  const sends = fixed + tokens(message(memory, state, turns, '')) + recalled
   return { parts, kept, sends, history: fixed + historyTokens(turns) }
 }
 
-function meter() {
+function meter(): Turn['meter'] {
   const { parts, kept, sends, history } = sizes()
-  const next = telemetry([['SENDS', kn(sends)], ['FIXED', kn(fixed)], ['MEMORY', k(parts.memory)], ['STATE', k(parts.state)], ['TURNS', `${k(parts.turns)} (LAST ${kept}/${turns.length})`]])
-  return `${next}${dim('  //  ')}${telemetry([['HISTORY', kn(history)]])}`
+  return [[['SENDS', kn(sends)], ['FIXED', kn(fixed)], ['MEMORY', k(parts.memory)], ['STATE', k(parts.state)], ['RECALL', kn(recalled)], ['TURNS', `${k(parts.earlier + parts.turns)} (LAST ${kept}/${turns.length})`]], [['HISTORY', kn(history)]]]
 }
 
 // Right-aligned above the input, the sync rate: the share of the history the next call doesn't resend, in
 // EVA-02 red (a full bar = Rime doing its job). The exact numbers are in the line under each reply.
+// A new rate counts to its value over a second at 10 frames a second, like the response timer (from 0 the
+// first time).
+let shown = 0
+let counting: NodeJS.Timeout | undefined
 function showContext() {
   if (!turns.length) return
   const { sends, history } = sizes()
-  const sync = Math.max(0, 1 - sends / history)
-  ui.corner(`${orange('SYNC')} ${bar(sync, 8, eva02)} ${styleText('bold', eva02(`${(sync * 100).toFixed(1)}%`))}`)
+  const [from, to, start] = [shown, Math.max(0, 1 - sends / history), Date.now()]
+  clearInterval(counting)
+  const draw = () => {
+    const f = Math.min(1, (Date.now() - start) / 1000)
+    shown = from + (to - from) * f
+    ui.corner(`${orange('SYNC')} ${bar(shown, 8, eva02)} ${styleText('bold', eva02(`${(shown * 100).toFixed(1)}%`))}`)
+    if (f === 1) clearInterval(counting)
+  }
+  draw()
+  counting = setInterval(draw, 100)
 }
 
 // Embed every turn that isn't yet: a new one right after it's saved, then old ones (backfill). Progress
@@ -149,30 +169,10 @@ async function index() {
   }
 }
 
-// Under the input: when the search model downloads, loads and works (blue), then that it loaded (green).
-// "loading" shows at least 1 s (a 0.4 s load would just flash), "loaded" for 2 s, like every short
-// confirmation (the clipboard's too). Downloading, indexing and searching show exactly as long as they last.
-let phase: 'off' | 'loading' | 'loaded' = 'off'
-let phaseTimer: NodeJS.Timeout | undefined
-let loadingSince = 0
-let downloading = false
+// Under the input, in blue, while a model downloads or turns are indexed (exactly as long as it lasts).
+let downloading = '' // which model is downloading
 const showStatus = () =>
-  ui.status(
-    downloading ? blue('downloading search model…')
-    : phase === 'loading' ? blue('loading search model…')
-    : left ? blue(`indexing ${left} turn${left === 1 ? '' : 's'}…`)
-    : phase === 'loaded' ? green('search model loaded')
-    : '',
-  )
-const after = (ms: number, next: typeof phase, then?: () => void) =>
-  (phaseTimer = setTimeout(() => ((phase = next), showStatus(), then?.()), ms))
-watch((s: EmbedderState) => {
-  clearTimeout(phaseTimer)
-  if (s === 'loading') (phase = 'loading'), (loadingSince = Date.now())
-  else if (s === 'ready') after(Math.max(0, loadingSince + 1000 - Date.now()), 'loaded', () => after(2000, 'off'))
-  else phase = 'off' // exited (a minute idle) or failed
-  showStatus()
-})
+  ui.status(downloading ? blue(`downloading ${downloading}…`) : left ? blue(`indexing ${left} turn${left === 1 ? '' : 's'}…`) : '')
 
 // The model's recall tool: hybrid search over every session of every project, as short hit lines.
 async function recall(query: string) {
@@ -181,6 +181,32 @@ async function recall(query: string) {
   showStatus()
   return store.search(query, undefined, 10, vector).map(hitLine).join('\n') || '(no matches)'
 }
+
+// One line per finished turn from the small model, in the background (the summary child exits 10 s after).
+// Turns older than the last few are then sent as these lines. A resumed session catches up, newest first.
+let summarizing = false
+async function summarizeTurns() {
+  if (summarizing || !has(SUMMARIZER)) return
+  summarizing = true
+  try {
+    for (const t of store.unsummarized(id, KEEP_TURNS + SUMMARY_TURNS)) {
+      const line = await summarize(t.text)
+      if (!line) continue
+      store.setSummary(t.id, line)
+      const turn = turns.find(x => x.id === t.id)
+      if (turn) turn.summary = line
+    }
+  } catch {
+    // the summary model failed: those turns are just left out of "Earlier in this session"; retried next turn
+  } finally {
+    summarizing = false
+  }
+}
+
+// The reranker's cut for automatic retrieval (scores are 0–1). End to end on the test set (gate 0.72 → rerank
+// → cut → top 3): the answer injected for 24/40, something injected for 1/40 no-answer questions (13/40 with
+// the gate alone), ~0.5 s per message; 0.1–0.3 score the same (DECISIONS.md, 2026-12-12).
+const RANK_CUT = 0.3
 
 let abort: AbortController | undefined // the running turn; Esc aborts it
 
@@ -197,14 +223,35 @@ async function handle(line: string, images: Image[] = []) {
   let afterRow = false
   const width = () => (process.stdout.columns || 80) - 1
   const steps: Step[] = []
-  const row = (s: Step) => (steps.push(s), out(own() + stepRow(steps.length, s.kanji, s.text, s.ms, width(), s.failed) + '\n'), (afterRow = true))
+  const row = (s: Step) => (steps.push(s), out(own() + stepRow(stepNumber(steps, steps.length - 1), s.kanji, s.text, s.ms, width(), s.failed) + '\n'), (afterRow = true))
   abort = new AbortController()
-  const sent = message(memory, state, turns, line)
+  // 第零段: before Claude starts, this project's past turns relevant to the message (not the last turns, which
+  // are sent anyway), at most 3, added under "# Relevant history".
+  const searched = Date.now()
+  ui.activity({ phase: 'running', tool: 'history', since: searched, step: 0, out: 0 }, 0)
+  const vector = vectors ? (await embed([line], true).catch(() => []))[0] : undefined
+  const reranker = has(RERANKER)
+  let related = store.related(line, project, vector, turns.slice(-KEEP_TURNS).map(t => t.id!), 10, reranker ? GATE.loose : GATE.cut)
+  // The reranker scores the turns that passed the gate (0–1) and drops the ones under its cut.
+  if (related.length && reranker) {
+    // The task state's goal line first, so "open it in my browser" means this task's "it": tested on the user's
+    // first real session (2026-12-12), a game turn "open the game in my browser" fell from 0.98 to 0.17 while a
+    // question about the game asked on purpose stayed at 0.99.
+    // No state yet (Claude often sets it in the turn that asks): the previous message instead, 2026-12-13.
+    const goal = state.split('\n').find(l => l.trim())?.trim() ?? turns.at(-1)?.user.slice(0, 300)
+    const scores = await rank(goal ? `${goal}\n${line}` : line, related.map(relatedText)).catch(() => undefined)
+    if (scores) related = related.map((r, i) => ({ ...r, score: scores[i] })).filter(r => r.score >= RANK_CUT).sort((a, b) => b.score - a.score)
+  }
+  related = related.slice(0, 3)
+  recalled = relatedTokens(related)
+  showStatus()
+  row({ kanji: '検索', text: related.length ? `HISTORY  ${related.length} HIT${related.length > 1 ? 'S' : ''}  TOKENS:${recalled}` : 'HISTORY  NONE', ms: Date.now() - searched, pre: true })
+  const sent = message(memory, state, turns, line, related)
   const r = await claudeTurn(
     sent,
     project,
     {
-      activity: a => ui.activity(a, steps.length + 1),
+      activity: a => ui.activity(a, steps.filter(isStep).length + 1),
       thought: (summary, ms) => row({ kanji: '思考', text: headline(summary), ms, thought: summary }),
       text: s => (afterRow && ((afterRow = false), out('\n')), out(s, true)), // Claude's markdown, styled
       tool: (c, seen, ms, failed) =>
@@ -213,6 +260,14 @@ async function handle(line: string, images: Image[] = []) {
       memory: text => store.setState(project, null, (memory = text)),
       state: text => store.setState(project, id, (state = text)),
       recall,
+      open: store.open,
+      take: () =>
+        ui.take().map(m => {
+          steps.push({ kanji: '追加', text: m.line, ms: 0, said: m.full })
+          out(`${last === '\n' ? '\n' : '\n\n'}${echo(m.line)}`)
+          afterRow = false
+          return { text: m.full, images: m.images }
+        }),
     },
     abort,
     images,
@@ -221,17 +276,19 @@ async function handle(line: string, images: Image[] = []) {
   if (r.error) out(`${own()}${alert(' 警告 ')} ${red(r.error)}\n`)
   if (!r.reply && !r.tools.length) return void ui.write('\n') // nothing happened (e.g. not signed in): nothing to save
   if (r.usage?.start) {
-    const m = Math.max(0, r.usage.start - tokens(sent))
-    fixed = measured ? Math.min(fixed, m) : m
-    measured = true
+    // sent includes the relevant history
+    if (sent.length > 4000 && r.usage.start > fixed) calibrate(sent.length, r.usage.start - fixed)
+    else fixed = Math.max(0, r.usage.start - tokens(sent))
   }
   // What the turn added: the message, then every step's replies, tool calls and results (real, from Claude).
-  const turn = { user: line, tools: r.tools, reply: r.reply || `(${r.error ?? 'no reply'})`, tokens: r.usage && r.usage.added + tokens(line), steps }
+  const usage = r.usage && { input: r.usage.input, cached: r.usage.cached, output: r.usage.output, steps: r.usage.steps, start: r.usage.start }
+  const turn: Turn = { user: line, tools: r.tools, reply: r.reply || `(${r.error ?? 'no reply'})`, tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
   turns.push(turn)
+  turn.meter = meter()
   store.saveTurn(id, project, turn, branch)
   if (turns.length === 1) ui.header(header()) // saved: the session id can be resumed now
-  void index()
-  ui.write(`${own()}${r.usage ? used(r.usage) : ''}${meter()}\n\n`)
+  void index().then(summarizeTurns)
+  ui.write(`${own()}${stats(turn)}`)
   showContext()
 }
 
@@ -239,16 +296,6 @@ async function handle(line: string, images: Image[] = []) {
 const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`rime --resume ${id}`)}\n` : '')
 
 const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
-// First run (or the model was deleted): fetch it in the background; search is keywords only until it lands.
-// Offline or failed: try again next start.
-downloading = store.vectors && !vectors
-if (downloading) {
-  showStatus()
-  download()
-    .then(() => (vectors = true))
-    .catch(() => {})
-    .finally(() => ((downloading = false), ui.header(header()), showStatus(), void index()))
-}
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
 // Redrawn when it changes: SEARCH once the model is downloaded, SESSION from NEW to the id once the first
@@ -262,13 +309,35 @@ const header = () =>
     '',
     // 起動 (boot): what Rime checked on start. The search model is READY once on disk (it loads on first use).
     ` ${orange('起動')} ${dim('BOOT')}   ${dim('DATABASE ···')} ${green('OK')}   ${dim('SEARCH MODEL ···')} ${
-      !store.vectors ? dim('OFF') : downloading ? blue('DOWNLOADING') : vectors ? green('READY') : red('MISSING')
+      !store.vectors ? dim('OFF') : downloading === 'search model' ? blue('DOWNLOADING') : vectors ? green('READY') : red('MISSING')
     }   ${dim('BACKEND ···')} ${orange('CLAUDE')}`,
   ].join('\n') + '\n\n'
 ui.header(header())
+
+// First run (or a model was deleted): fetch the missing models in the background, one at a time, the search
+// model first. Search is keywords only until it lands; without the reranker retrieval uses the gate alone;
+// without the summary model there are no turn summaries. Offline or failed: try again next start.
+void (async () => {
+  if (store.vectors && !vectors) {
+    downloading = 'search model'
+    ui.header(header())
+    showStatus()
+    await download().then(() => (vectors = true), () => {})
+    ui.header(header())
+    void index()
+  }
+  for (const [m, what] of [[RERANKER, 'reranker'], [SUMMARIZER, 'summary model']] as const) {
+    if (!vectors || has(m)) continue
+    downloading = what
+    showStatus()
+    await fetchModel(m).catch(() => {})
+  }
+  downloading = ''
+  showStatus()
+})()
 
 // A resumed session opens with a title card, like an episode's: 第参話 = this folder's 3rd session.
 if (resumed) ui.write(`${titleCard(store.sessions(project).find(r => r.id === id)!, (process.stdout.columns || 80) - 1)}\n\n`)
 ui.write(transcript(turns))
 showContext()
-void index()
+void index().then(summarizeTurns)

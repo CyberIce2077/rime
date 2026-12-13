@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readView, replace } from './claude.ts'
+import { applyEdits, grep, readView, replace } from './claude.ts'
 
 test('replace needs a unique match unless replace_all', () => {
   assert.equal(replace('a b a', 'b', 'c'), 'a c a')
@@ -19,4 +19,25 @@ test('readView numbers lines, pages with offset and lists directories', () => {
   mkdirSync(join(dir, 'sub'))
   assert.equal(readView(join(dir, 'f.txt'), 1, 1), '     2\ttwo\n[1 more lines; read again with offset 2]')
   assert.equal(readView(dir), 'f.txt\nsub/')
+})
+
+test('several edits apply in order, all or none', () => {
+  assert.equal(applyEdits('a b c', [{ old_string: 'a', new_string: 'x' }, { old_string: 'x b', new_string: 'y' }]), 'y c')
+  assert.throws(() => applyEdits('a b c', [{ old_string: 'a', new_string: 'x' }, { old_string: 'zzz', new_string: 'y' }]), /edit 2 of 2: old_string not found; nothing was changed/)
+  assert.throws(() => applyEdits('a', [{ old_string: 'zzz', new_string: 'y' }]), /^Error: old_string not found$/)
+})
+
+test('grep finds numbered lines in a folder, skipping node_modules and dot folders, and stays inside the project', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const dir = mkdtempSync(`${tmpdir()}/rime-`)
+  mkdirSync(`${dir}/src`), mkdirSync(`${dir}/node_modules`), mkdirSync(`${dir}/.git`)
+  writeFileSync(`${dir}/src/app.js`, 'const a = 1\nfunction loadPhoto() {}\n')
+  writeFileSync(`${dir}/node_modules/x.js`, 'function loadPhoto() {}\n')
+  writeFileSync(`${dir}/.git/y`, 'loadPhoto\n')
+  assert.equal(grep(dir, 'loadphoto'), 'src/app.js:2: function loadPhoto() {}')
+  assert.equal(grep(dir, 'nothing here'), 'no matches')
+  writeFileSync(`${dir}/big.txt`, Array.from({ length: 150 }, () => 'hit').join('\n'))
+  assert.match(grep(dir, 'hit', 'big.txt'), /big\.txt:100: hit\n\[50 more matches/)
+  assert.throws(() => grep(dir, 'x', '..'), /outside the project/)
 })

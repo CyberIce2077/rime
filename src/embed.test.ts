@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { clean, download, embed, hasModel, stop } from './embed.ts'
+import { clean, download, embed, has, hasModel, rank, RERANKER, stop, summarize, SUMMARIZER } from './embed.ts'
 
 test('clean replaces words over 100 characters', () => {
   assert.equal(clean(`a ${'x'.repeat(101)} b ${'y'.repeat(100)}`), `a … b ${'y'.repeat(100)}`)
@@ -35,4 +35,22 @@ test('download keeps the file only when the checksum matches', async () => {
   } finally {
     server.close()
   }
+})
+
+// The real reranker in the search child (~1GB while it runs).
+test('the reranker scores the turn that answers above the one that does not', { skip: !has(RERANKER) && 'no reranker in ~/.rime/models' }, async () => {
+  const [yes, no] = await rank('why does the login page loop back to sign-in?', [
+    'user: the login page keeps redirecting to sign-in\nassistant: The session cookie was set on the wrong domain; fixed in auth.ts.',
+    'user: add a dark theme\nassistant: Added a dark palette to theme.css.',
+  ])
+  stop()
+  assert.ok(yes > 0.5 && no < 0.1, `${yes} vs ${no}`)
+})
+
+// The real summary model in its own child (~2.1GB while it runs).
+test('the summary model writes one line', { skip: !has(SUMMARIZER) && 'no summary model in ~/.rime/models' }, async () => {
+  const line = await summarize('User: the login page keeps redirecting to sign-in\n\n[tools: read src/auth.ts; edit src/auth.ts]\n\nAssistant (final reply): The session cookie was set on the wrong domain. Fixed in src/auth.ts.')
+  stop()
+  assert.ok(line.length > 10 && line.length < 300 && !line.includes('\n'), line)
+  assert.match(line, /cookie|auth|login/i)
 })

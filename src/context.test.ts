@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assemble, cap, historyTokens, message, tokens } from './context.ts'
+import { assemble, calibrate, cap, historyTokens, message, nudge, relatedTokens, tokens } from './context.ts'
 
 test('cap keeps short output and elides the middle of long output', () => {
   assert.equal(cap('a\nb'), 'a\nb')
@@ -21,6 +21,11 @@ test('assemble sends memory, state and only the last turns, capped', () => {
   assert.ok(!prompt.includes('user: q5'))
   assert.ok(prompt.includes('user: q6'))
   assert.ok(prompt.includes('399 passed, 1 failed')) // the tail survives capping
+  assert.ok(prompt.includes('✓ test 5 passes\n[… 390 lines elided …]')) // the last turn in full, capped
+  assert.ok(prompt.includes('user: q8\ntools: bash npm test\nassistant: a8')) // older ones on one line
+  assert.equal(prompt.split('lines elided').length, 2)
+  const long = assemble('', '', [{ id: 7, user: 'q', tools: [{ name: 'bash', input: 'x'.repeat(900), output: '' }], reply: 'a' }]).prompt
+  assert.ok(long.includes(`[bash ${'x'.repeat(499)}… (open turn 7)]`))
   assert.ok(tokens(prompt) < historyTokens(turns) / 10)
   assert.equal(historyTokens([{ user: 'q', tools, reply: 'a', tokens: 7 }, { user: 'q', tools: [], reply: 'a' }]), 7 + tokens('user: q\nassistant: a'))
 })
@@ -32,4 +37,74 @@ test('message has memory, state, last turns and the message, not the system prom
   assert.ok(m.includes('user: q\nassistant: a'))
   assert.ok(m.endsWith('# Message\nnext'))
   assert.ok(!m.includes('You are Rime'))
+})
+
+test('cap names the handle of a saved output', () => {
+  const long = Array.from({ length: 100 }, (_, i) => `line ${i}`).join('\n')
+  assert.equal(cap(long, 20, 20, 9312).split('\n')[20], '[… 60 lines elided; open output 9312 …]')
+})
+
+test('relevant history goes after the task state and before the last turns', () => {
+  const related = [{ id: 4821, date: '2026-12-10', title: 'make the boss level', user: 'fix the yeti timer', reply: 'x'.repeat(2000) }]
+  const m = message('', '- [ ] timer', [{ user: 'q', tools: [], reply: 'a' }], 'next', related)
+  const at = (s: string) => m.indexOf(s)
+  assert.ok(at('# Task state') < at('# Relevant history') && at('# Relevant history') < at('# Last turns'))
+  assert.ok(m.includes('turn 4821 · 2026-12-10 · "make the boss level"\nuser: fix the yeti timer\nassistant: xxx'))
+  assert.ok(!m.includes('x'.repeat(700))) // the reply is cut
+  assert.ok(relatedTokens(related) > 250 && relatedTokens(related) < 450) // ~1,100 characters
+  assert.ok(!message('', '', [], 'next').includes('Relevant history')) // nothing relevant: no section
+})
+
+test('turns before the last ones go as their one-line summaries, between the state and the last turns', () => {
+  const turns = Array.from({ length: 25 }, (_, i) => ({ id: i + 1, user: `q${i + 1}`, tools: [], reply: `a${i + 1}`, summary: `did ${i + 1}` }))
+  const m = message('', '', turns, 'next')
+  assert.ok(m.includes('# Earlier in this session (open turn <id> for the whole turn)\nturn 7: did 7\n'))
+  assert.ok(!m.includes('turn 6: did 6')) // only the 15 before the last 4
+  assert.ok(m.includes('turn 21: did 21') && !m.includes('turn 22: did 22')) // the last 4 are there in full instead
+  assert.ok(m.indexOf('# Task state') < m.indexOf('# Earlier') && m.indexOf('# Earlier') < m.indexOf('# Last turns'))
+  assert.ok(!message('', '', turns.slice(0, 4), 'next').includes('# Earlier')) // no older turns: no section
+})
+
+test('the state nudge: after 5 turns without update_state, or a 3+ step turn without one', () => {
+  const plain = { user: 'q', tools: [], reply: 'a' }
+  const update = { user: 'q', tools: [{ name: 'update_state', input: '', output: 'ok' }], reply: 'a' }
+  const busy = { user: 'q', tools: [{ name: 'read', input: 'a.ts', output: '' }, { name: 'edit', input: 'a.ts', output: 'edited' }], reply: 'a' } // 3 steps
+  assert.equal(nudge([]), '')
+  assert.equal(nudge([update, plain, plain, plain, plain]), '') // 4 turns since
+  assert.match(nudge([update, plain, plain, plain, plain, plain]), /hasn't been updated in the last 5 turns/)
+  assert.match(nudge([plain, plain, plain, plain, plain]), /last 5 turns/) // never updated
+  assert.match(nudge([update, busy]), /the last turn did work \(3 steps\)/)
+  assert.match(nudge([update, { ...plain, usage: { input: 1, cached: 0, output: 1, steps: 4 , start: 1 } }]), /\(4 steps\)/) // real step count wins
+  assert.equal(nudge([{ ...busy, tools: [...busy.tools, update.tools[0]] }]), '') // updated in that turn
+  assert.ok(message('', '', [update, busy], 'next').endsWith('# Message\nnext\n\n(Reminder: the last turn did work (3 steps) without updating the task state. Update it with update_state.)'))
+  assert.ok(message('', '', [update], 'next').endsWith('# Message\nnext'))
+})
+
+test('the project memory nudge: empty memory at the 3rd turn, then every 5th', () => {
+  const update = { user: 'q', tools: [{ name: 'update_state', input: '', output: 'ok' }], reply: 'a' }
+  const turns = (n: number) => Array.from({ length: n }, () => update)
+  const fires = (n: number, memory = '') => nudge(turns(n), memory).includes('project memory is empty')
+  assert.deepEqual([1, 2, 3, 4, 7, 8, 13].map(n => fires(n)), [false, false, true, false, false, true, true])
+  assert.equal(fires(3, '- we use SQLite'), false) // something saved: no reminder
+  assert.equal(fires(3, '  \n'), true) // whitespace is empty
+  // both reminders at once, one per line, after the message
+  const busy = { user: 'q', tools: [{ name: 'read', input: 'a', output: '' }, { name: 'edit', input: 'a', output: '' }], reply: 'a' }
+  const m = message('', '', [update, update, busy], 'next')
+  assert.ok(m.endsWith('# Message\nnext\n\n(Reminder: the last turn did work (3 steps) without updating the task state. Update it with update_state.)\n(Reminder: the project memory is empty. If this session made decisions or learned facts that other sessions in this folder will need, save them with update_memory.)'))
+})
+
+test('tokens follow the measured characters per token', () => {
+  calibrate(4000, 1000)
+  assert.equal(tokens('x'.repeat(400)), 100)
+  calibrate(1000, 1) // clamped
+  assert.equal(tokens('x'.repeat(450)), 100)
+  calibrate(2500, 1000)
+})
+
+test('a message sent during a turn goes to Claude with that turn, in full and in brief', () => {
+  const t = { id: 3, user: 'fix the header', tools: [{ name: 'read', input: 'index.html', output: 'x', id: 9 }], reply: 'done', steps: [{ kanji: '追加', text: 'use blue', ms: 0, said: 'use blue' }] }
+  const one = assemble('', '', [t]).parts.turns
+  assert.ok(one.includes('user: fix the header\nuser (sent during the turn): use blue\n[read index.html]'))
+  const brief = assemble('', '', [t, { user: 'q', tools: [], reply: 'a' }]).parts.turns
+  assert.ok(brief.includes('user: fix the header\nuser (sent during the turn): use blue\ntools: read index.html (output 9)'))
 })

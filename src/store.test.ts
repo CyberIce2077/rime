@@ -1,19 +1,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { hitLine, openStore } from './store.ts'
+import type { Turn } from './context.ts'
+import { GATE, hitLine, openStore } from './store.ts'
 
-const turn = (user: string, output = '') => ({ user, reply: `re: ${user}`, tools: output ? [{ name: 'bash', input: 'npm test', output }] : [] })
+const turn = (user: string, output = ''): Turn => ({ user, reply: `re: ${user}`, tools: output ? [{ name: 'bash', input: 'npm test', output }] : [] })
 
 test('turns are saved per session and project; no id resumes the most recent session', () => {
   const store = openStore(':memory:')
   assert.equal(store.load('/p'), undefined)
 
-  store.saveTurn('a', '/p', turn('one', 'line 1\nline 2'))
+  const one = turn('one', 'line 1\nline 2'), three = turn('three')
+  store.saveTurn('a', '/p', one)
   store.saveTurn('b', '/p', turn('two'))
-  store.saveTurn('a', '/p', turn('three'))
+  store.saveTurn('a', '/p', three)
   store.saveTurn('c', '/other', turn('elsewhere'))
 
-  assert.deepEqual(store.load('/p', 'a'), { id: 'a', turns: [turn('one', 'line 1\nline 2'), turn('three')] })
+  // saving sets the handles: the turn's id and each tool call's
+  assert.deepEqual([one.id, one.tools[0].id, three.id], [1, 1, 3])
+  assert.deepEqual(store.load('/p', 'a'), { id: 'a', turns: [one, three] })
   assert.equal(store.load('/p')?.id, 'a') // a's last turn is newer than b's
   assert.equal(store.load('/p', 'c'), undefined) // belongs to another project
   assert.equal(store.load('/other')?.id, 'c')
@@ -151,10 +155,67 @@ test('episodes are stored per folder; a gap is never filled', async () => {
   store.close()
 })
 
-test('steps and token counts are saved with the turn; thinking summaries are searchable', () => {
+test('steps, token counts, usage and the sizes line are saved with the turn; thinking summaries are searchable', () => {
   const store = openStore(':memory:')
   const steps = [{ kanji: '思考', text: 'Checking the loader', ms: 2100, thought: 'Checking the loader\nThe parser returns null for an empty file' }, { kanji: '実行', text: 'BASH false', ms: 40, failed: true }]
-  store.saveTurn('a', '/p', { ...turn('fix it'), tokens: 512, steps })
-  assert.deepEqual(store.load('/p', 'a')?.turns[0], { ...turn('fix it'), tokens: 512, steps })
+  const usage = { input: 9100, cached: 6200, output: 1200, steps: 3, start: 4800 }
+  const meter: [string, string][][] = [[['SENDS', '6.7k'], ['TURNS', '1.8k (LAST 3/3)']], [['HISTORY', '30.0k']]]
+  store.saveTurn('a', '/p', { ...turn('fix it'), tokens: 512, steps, usage, meter })
+  assert.deepEqual(store.load('/p', 'a')?.turns[0], { ...turn('fix it'), id: 1, tokens: 512, steps, usage, meter })
   assert.match(store.search('parser returns null')[0]?.snippet ?? '', /parser/)
+})
+
+test('open: a past turn with its tool outputs capped and named, or one output in full', () => {
+  const store = openStore(':memory:')
+  const long = Array.from({ length: 100 }, (_, i) => `line ${i}`).join('\n')
+  const t = turn('run the tests', long)
+  store.saveTurn('a', '/p', t)
+  const whole = store.open(`turn ${t.id}`)!
+  assert.match(whole, /^turn 1 · \d{4}-/)
+  assert.ok(whole.includes('user: run the tests\n[bash npm test] (output 1)'))
+  assert.ok(whole.includes('[… 60 lines elided; open output 1 …]'))
+  assert.ok(whole.endsWith('assistant: re: run the tests'))
+  assert.equal(store.open('output 1'), `[bash npm test]\n${long}`)
+  assert.equal(store.open('turn 9'), undefined)
+  assert.equal(store.open('file 1'), undefined)
+})
+
+test('related: this project\'s turns past the gate, minus the excluded, with message and reply', () => {
+  const store = openStore(':memory:')
+  const a = turn('the yeti boss fight timer resets', 'timer.js: boss timer resets on phase change')
+  store.saveTurn('s', '/p', a)
+  store.saveTurn('s', '/p', turn('unrelated: write the README'))
+  store.saveTurn('o', '/other', turn('the yeti boss fight timer resets in another project'))
+  // keyword only (no vector): bm25 alone stays under the cut, so nothing is injected
+  assert.deepEqual(store.related('yeti boss timer', '/p', undefined), [])
+  const cut = GATE.cut
+  GATE.cut = 0
+  try {
+    const r = store.related('yeti boss timer', '/p', undefined)
+    assert.deepEqual(r.map(x => [x.id, x.user]), [[a.id, a.user]]) // not the other project's
+    assert.deepEqual(store.related('yeti boss timer', '/p', undefined, [a.id!]), [])
+  } finally {
+    GATE.cut = cut
+  }
+})
+
+test('summaries: the session\'s turns without one, newest first; saved and loaded back', () => {
+  const store = openStore(':memory:')
+  const a = turn('first', 'out'), b = turn('second')
+  store.saveTurn('s', '/p', a)
+  store.saveTurn('s', '/p', b)
+  store.saveTurn('o', '/p', turn('other session'))
+  const todo = store.unsummarized('s', 10)
+  assert.deepEqual(todo.map(t => t.id), [b.id, a.id])
+  assert.match(todo[1].text, /^User: first\n\n\[tools: bash npm test\]\n\nAssistant \(final reply\): re: first$/)
+  store.setSummary(b.id!, 'Answered the second question.')
+  assert.deepEqual(store.unsummarized('s', 10).map(t => t.id), [a.id])
+  assert.equal(store.load('/p', 's')?.turns[1].summary, 'Answered the second question.')
+})
+
+test('a message sent during a turn is searchable and in open', () => {
+  const store = openStore(':memory:')
+  store.saveTurn('a', '/p', { ...turn('fix the header'), steps: [{ kanji: '追加', text: 'use the teal palette', ms: 0, said: 'use the teal palette' }] })
+  assert.match(store.open('turn 1') ?? '', /user \(sent during the turn\): use the teal palette/)
+  assert.equal(store.search('teal palette').length, 1)
 })
