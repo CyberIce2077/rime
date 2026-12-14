@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyEdits, grep, readView, replace } from './claude.ts'
+import { applyEdits, grep, inside, parsePicks, readView, replace } from './claude.ts'
 
 test('replace needs a unique match unless replace_all', () => {
   assert.equal(replace('a b a', 'b', 'c'), 'a c a')
@@ -40,4 +40,17 @@ test('grep finds numbered lines in a folder, skipping node_modules and dot folde
   writeFileSync(`${dir}/big.txt`, Array.from({ length: 150 }, () => 'hit').join('\n'))
   assert.match(grep(dir, 'hit', 'big.txt'), /big\.txt:100: hit\n\[50 more matches/)
   assert.throws(() => grep(dir, 'x', '..'), /outside the project/)
+})
+
+test('read, write and edit stay inside the project folder', () => {
+  assert.equal(inside('/p/proj', 'src/a.ts'), '/p/proj/src/a.ts')
+  assert.throws(() => inside('/p/proj', '../other/a.ts'), /outside the project folder/)
+  assert.throws(() => inside('/p/proj', '/etc/hosts'), /outside the project folder/)
+})
+
+test('parsePicks reads the rerank model\'s array: valid, unique, at most 3', () => {
+  assert.deepEqual(parsePicks('[2, 1]', 5), [1, 0])
+  assert.deepEqual(parsePicks('Here: [3, 3, 9, 0, 1, 2, 4]', 5), [2, 0, 1])
+  assert.deepEqual(parsePicks('[]', 5), [])
+  assert.deepEqual(parsePicks('none', 5), [])
 })

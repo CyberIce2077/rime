@@ -4,6 +4,11 @@
 // output is the full output; id: its handle once saved (`open output <id>` pages through it).
 export type ToolCall = { name: string; input: string; output: string; id?: number }
 export type Image = { data: string; media: 'image/png' } // a pasted image, base64; sent with its message only
+// A question Claude asks mid-turn (the ask tool): 2–4 options, each with an optional description and preview;
+// multiSelect: the user may check several. The answer: the chosen options' labels and/or the user's own words, and
+// an optional note; undefined = skipped.
+export type Question = { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
+export type Answer = { picked: string[]; text?: string; note?: string }
 // tokens: what the turn added to the context (the message, every step's output and tool results), from
 // Claude's usage; missing for turns from before real counts, which are estimated.
 // steps: what the turn's steps showed (kanji, row text, time, failed, a thinking step's full summary), kept so
@@ -13,8 +18,10 @@ export type Image = { data: string; media: 'image/png' } // a pasted image, base
 export type Step = { kanji: string; text: string; ms: number; failed?: boolean; thought?: string; pre?: boolean; said?: string }
 // The messages a turn got while it ran, as lines for Claude and search.
 export const during = (steps: Step[] = []) => steps.flatMap(s => (s.said ? [`user (sent during the turn): ${s.said}`] : []))
-// What the turn cost, from Claude: input over all steps, of it cached, output, steps, the first step's input.
-export type Usage = { input: number; cached: number; output: number; steps: number; start: number }
+// What the turn cost, from Claude: input over all steps, of it cached (read from the cache) and written (cache
+// writes), output (of it thinking), steps, the first step's input, and the SDK's cost estimate at API prices (USD).
+// written, thinking and cost are missing on turns from before 2026-12-13.
+export type Usage = { input: number; cached: number; written?: number; output: number; thinking?: number; steps: number; start: number; cost?: number }
 // id: the turn's handle once saved (`open turn <id>`).
 // summary: one line written by the small model after the turn, sent for turns older than the last few.
 // meter: the sizes line under the reply (groups of KEY:VALUE pairs), saved so a resumed session shows it again.
@@ -28,6 +35,8 @@ Each message shows you the project memory, this session's task state and only th
 Keep the task state current with update_state (goal, plan, done, todo), so "what is left" can be answered from it. Put decisions and facts every session of this folder needs in the project memory with update_memory. Both replace the whole text.
 Tool output is cut to its start and end; read files in pages with offset. Each bash command needs the user's approval, so prefer read and grep for looking at files. For a big file (a few hundred lines or more), find the part you need with grep and read only that part (offset, limit), instead of reading the whole file again.
 Each step resends the whole conversation, so make independent tool calls in the same step (several reads at once), and put all the changes to a file in one edit call with edits.
+When a decision is the user's to make (real alternatives you can't settle yourself), ask with the ask tool instead of guessing, the recommended option first; don't ask what you can decide.
+To change an existing file, use edit, even for many changes; rewrite it with write only when most of it changes. Everything you write is output, the most expensive part of a step.
 Be brief: the user reads your replies in a terminal.`
 
 export const KEEP_TURNS = 4

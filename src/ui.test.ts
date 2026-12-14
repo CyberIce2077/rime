@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { stripVTControlCharacters } from 'node:util'
 import assert from 'node:assert/strict'
-import { bar, boxRows, missingBlanks, requestRows, cells, historyLabel, markdown, renderMarkdown, jumpLabel, headline, stepRow, took, wordWrap, workBlock, clock, expand, highlight, inputSpan, lineAt, lineMove, numeral, pill, selectedText, suggest, wordAt, wordEnd, wordStart, wrap, settler, type Command } from './ui.ts'
+import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
 import type { Activity } from './claude.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
@@ -197,4 +197,13 @@ test('the step row switches phase only once the new phase lasts 150 ms', () => {
   s.set(a('running', 'bash'), 1, 220)
   assert.equal(s.get(300).a?.phase, 'thinking') // the flips never show
   assert.equal(s.get(370).a?.phase, 'running')
+})
+
+test('printable: text keys type, Backspace (DEL) and control keys don\'t', () => {
+  assert.equal(printable('a', {}), true)
+  assert.equal(printable('霧', {}), true)
+  assert.equal(printable('\x7f', { name: 'backspace' }), false)
+  assert.equal(printable('\x01', { ctrl: true }), false)
+  assert.equal(printable('b', { meta: true }), false)
+  assert.equal(printable(undefined, { name: 'up' }), false)
 })

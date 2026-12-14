@@ -5,21 +5,22 @@
 // Usage: rime                  start a new session
 //        rime --resume [id]    resume a session (pick one if no id)
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { styleText } from 'node:util'
-import { claudeTurn, type Usage } from './claude.ts'
+import { claudeTurn, EFFORTS, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
 import { assemble, calibrate, cap, historyTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
-import { download, embed, fetchModel, has, hasModel, MODEL, rank, RERANKER, summarize, SUMMARIZER } from './embed.ts'
+import { download, embed, hasModel, MODEL } from './embed.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { GATE, hitLine, openStore } from './store.ts'
-import { alert, bar, blue, echo, eva02, eye, green, headline, kanjiFor, onRed, orange, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
+import { alert, bar, blue, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
-const VERSION = '0.0.12'
+const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string // was a constant that stayed 0.0.12 in the 0.0.13 release
 const project = process.cwd()
 const home = homedir()
 const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project // as shown
@@ -93,15 +94,75 @@ let state = store.getState(project, id) // this session's task state
 const kn = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
 const k = (s: string) => kn(tokens(s))
 // What the turn really cost, from Claude: input over all steps (and how much of it came from the cache).
-const used = (u: Pick<Usage, 'input' | 'cached' | 'output' | 'steps'>) => `${telemetry([['IN', kn(u.input)], ['CACHED', kn(u.cached)], ['OUT', kn(u.output)], ['STEPS', u.steps]])}\n`
+// WRITTEN (cache writes) and API_COST (the SDK's estimate at API prices) only on turns saved since 2026-12-13.
+const used = (u: Turn['usage'] & {}) =>
+  `${telemetry([['IN', kn(u.input)], ['CACHED', kn(u.cached)], ...(u.written !== undefined ? [['WRITTEN', kn(u.written)] as [string, string]] : []), ['OUT', kn(u.output)], ['STEPS', u.steps], ...(u.cost !== undefined ? [['API_COST', `$${u.cost.toFixed(2)}`] as [string, string]] : [])])}\n`
 // Under each reply, live and when resumed: what the turn cost, then what the next call sends. Turns saved before
 // the sizes line was (2026-12-13) show only the cost line.
 const stats = (t: Turn) => {
   const rows = [t.usage && used(t.usage).trimEnd(), t.meter?.map(g => telemetry(g)).join(dim('  //  '))].filter(Boolean)
   return rows.length ? `${rows.join('\n')}\n\n` : ''
 }
+// Which Claude model does each job (ROLES in claude.ts) and at what effort, picked with /model and kept for every
+// later session: settings model.<role> and effort.<role>.<model> (each model keeps its own effort, asked for
+// 2026-12-13). Search stays the local embedder (shown, not selectable).
+const roles = Object.keys(ROLES) as Role[]
+const isEffort = (e?: string): e is Effort => EFFORTS.includes(e as Effort)
+const choices = (r: Role): readonly ModelName[] => ROLES[r].choices
+const modelOf = (r: Role): ModelName => {
+  const m = store.getSetting(`model.${r}`) as ModelName
+  return choices(r).includes(m) ? m : ROLES[r].model
+}
+const effortOf = (r: Role, m: ModelName): Effort | undefined => {
+  const d = 'effort' in ROLES[r] ? (ROLES[r] as { effort: Effort }).effort : undefined
+  if (!d) return undefined
+  const e = store.getSetting(`effort.${r}.${m}`)
+  return isEffort(e) ? e : d
+}
+let model = modelOf('main')
+let effort = effortOf('main', model)!
+const decided = () => {
+  model = modelOf('main')
+  effort = effortOf('main', model)!
+  ui.header(header())
+  ui.write(`${orangeDim('決定')} ${rolesLine()}  ${dim('saved for new sessions too')}\n\n`)
+}
+// Each role's model (and effort), as KEY:VALUE pairs: MAIN:OPUS/HIGH  EXPLORE:HAIKU/LOW …
+const rolesLine = () => telemetry(roles.map(r => [ROLES[r].label, `${modelOf(r).toUpperCase()}${effortOf(r, modelOf(r)) ? `/${effortOf(r, modelOf(r))!.toUpperCase()}` : ''}`] as [string, string]))
+// /model: the picker (design B, 2026-12-13); /model <name> [effort]: the main model directly (also when piped).
+async function setModel(arg: string) {
+  const [m, e] = arg.toLowerCase().split(/\s+/).filter(Boolean) as [ModelName | undefined, string | undefined]
+  if (!m) {
+    if (abort) return ui.write(`${alert(' 警告 ')} ${red('/model opens once Claude has finished.')}\n\n`) // it takes the input box's place
+    const rows = roles.map(r => ({
+      name: ROLES[r].label,
+      at: choices(r).indexOf(modelOf(r)),
+      options: choices(r).map(c => ({
+        label: MODELS[c].label,
+        level: effortOf(r, c) && EFFORTS.indexOf(effortOf(r, c)!),
+        detail: telemetry([['COST', MODELS[c].cost.padEnd(3)]]) + (c === ROLES[r].model ? `  ${dim('DEFAULT')}` : ''),
+      })),
+    }))
+    const p = await ui.pickModel([...rows, { name: 'SEARCH', at: 0, options: [{ label: 'BGE-SMALL 1.5', detail: dim('LOCAL  fixed') }] }], EFFORTS)
+    // Cancelled: say what stays, like Claude Code's "Kept model as …" (a bare ❯ /model line looked broken, 2026-12-13).
+    if (!p) return ui.write(`${orangeDim('決定')} ${rolesLine()}  ${dim('kept')}\n\n`)
+    roles.forEach((r, i) => {
+      store.setSetting(`model.${r}`, choices(r)[p.at[i]])
+      choices(r).forEach((c, j) => p.levels[i][j] !== undefined && store.setSetting(`effort.${r}.${c}`, EFFORTS[p.levels[i][j]!]))
+    })
+    return decided()
+  }
+  if (!m || !choices('main').includes(m) || (e && !isEffort(e)))
+    return ui.write(`${alert(' 警告 ')} ${red(`Unknown ${m && choices('main').includes(m) ? `effort ${e}` : `model ${m}`}.`)} Models: ${choices('main').join(', ')}; efforts: ${EFFORTS.join(', ')}.\n\n`)
+  store.setSetting('model.main', m)
+  if (isEffort(e)) store.setSetting(`effort.main.${m}`, e)
+  decided()
+}
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
-const commands: Command[] = [{ name: '/exit', desc: 'Exit Rime', run: () => ui.close() }]
+const commands: Command[] = [
+  { name: '/exit', desc: 'Exit Rime', run: () => ui.close() },
+  { name: '/model', desc: 'Choose the model and effort', run: setModel },
+]
 
 // The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
 // schemas): ~2.2k (measured 2026-12-13), so the sync rate shows from the start. After each call, Claude's real
@@ -182,38 +243,34 @@ async function recall(query: string) {
   return store.search(query, undefined, 10, vector).map(hitLine).join('\n') || '(no matches)'
 }
 
-// One line per finished turn from the small model, in the background (the summary child exits 10 s after).
+// One line per finished turn from Haiku, in the background.
 // Turns older than the last few are then sent as these lines. A resumed session catches up, newest first.
 let summarizing = false
 async function summarizeTurns() {
-  if (summarizing || !has(SUMMARIZER)) return
+  if (summarizing) return
   summarizing = true
   try {
     for (const t of store.unsummarized(id, KEEP_TURNS + SUMMARY_TURNS)) {
-      const line = await summarize(t.text)
+      const line = await summarize(t.text, MODELS[modelOf('summary')].id)
       if (!line) continue
       store.setSummary(t.id, line)
       const turn = turns.find(x => x.id === t.id)
       if (turn) turn.summary = line
     }
   } catch {
-    // the summary model failed: those turns are just left out of "Earlier in this session"; retried next turn
+    // Haiku failed (offline, usage limit): those turns are just left out of "Earlier in this session"; retried next turn
   } finally {
     summarizing = false
   }
 }
 
-// The reranker's cut for automatic retrieval (scores are 0–1). End to end on the test set (gate 0.72 → rerank
-// → cut → top 3): the answer injected for 24/40, something injected for 1/40 no-answer questions (13/40 with
-// the gate alone), ~0.5 s per message; 0.1–0.3 score the same (DECISIONS.md, 2026-12-12).
-const RANK_CUT = 0.3
 
 let abort: AbortController | undefined // the running turn; Esc aborts it
 
 async function handle(line: string, images: Image[] = []) {
   if (line.startsWith('/')) {
     const c = commands.find(c => c.name === line.split(' ')[0])
-    return c ? c.run() : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
+    return c ? c.run(line.slice(c.name.length).trim()) : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
   }
   let last = '\n' // last character written, so a step row or error starts on its own line
   const out = (s: string, claude = false) => void (s && (ui.write(s, claude), (last = s.at(-1)!)))
@@ -230,17 +287,17 @@ async function handle(line: string, images: Image[] = []) {
   const searched = Date.now()
   ui.activity({ phase: 'running', tool: 'history', since: searched, step: 0, out: 0 }, 0)
   const vector = vectors ? (await embed([line], true).catch(() => []))[0] : undefined
-  const reranker = has(RERANKER)
-  let related = store.related(line, project, vector, turns.slice(-KEEP_TURNS).map(t => t.id!), 10, reranker ? GATE.loose : GATE.cut)
-  // The reranker scores the turns that passed the gate (0–1) and drops the ones under its cut.
-  if (related.length && reranker) {
+  let related = store.related(line, project, vector, turns.slice(-KEEP_TURNS).map(t => t.id!), 10, GATE.loose)
+  // The rerank model (Haiku by default) picks the turns that help, best first, at most 3; when it can't be reached
+  // (offline, usage limit) the gate alone at its stricter cut (DECISIONS.md, 2026-12-13).
+  if (related.length) {
     // The task state's goal line first, so "open it in my browser" means this task's "it": tested on the user's
     // first real session (2026-12-12), a game turn "open the game in my browser" fell from 0.98 to 0.17 while a
     // question about the game asked on purpose stayed at 0.99.
     // No state yet (Claude often sets it in the turn that asks): the previous message instead, 2026-12-13.
     const goal = state.split('\n').find(l => l.trim())?.trim() ?? turns.at(-1)?.user.slice(0, 300)
-    const scores = await rank(goal ? `${goal}\n${line}` : line, related.map(relatedText)).catch(() => undefined)
-    if (scores) related = related.map((r, i) => ({ ...r, score: scores[i] })).filter(r => r.score >= RANK_CUT).sort((a, b) => b.score - a.score)
+    const picked = await pickRelevant(goal ? `${goal}\n${line}` : line, related.map(relatedText), MODELS[modelOf('rerank')].id).catch(() => undefined)
+    related = picked ? picked.map(i => related[i]) : related.filter(r => r.score >= GATE.cut)
   }
   related = related.slice(0, 3)
   recalled = relatedTokens(related)
@@ -257,6 +314,7 @@ async function handle(line: string, images: Image[] = []) {
       tool: (c, seen, ms, failed) =>
         row({ kanji: kanjiFor(c.name), text: `${c.name.toUpperCase()} ${c.input.split('\n')[0]}  LINES:${lines(c)}  MODEL_SEES:${count(seen)}`, ms, ...(failed && { failed }) }),
       ask: ui.ask,
+      choose: ui.choose,
       memory: text => store.setState(project, null, (memory = text)),
       state: text => store.setState(project, id, (state = text)),
       recall,
@@ -271,6 +329,7 @@ async function handle(line: string, images: Image[] = []) {
     },
     abort,
     images,
+    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')) },
   )
   abort = undefined
   if (r.error) out(`${own()}${alert(' 警告 ')} ${red(r.error)}\n`)
@@ -281,7 +340,7 @@ async function handle(line: string, images: Image[] = []) {
     else fixed = Math.max(0, r.usage.start - tokens(sent))
   }
   // What the turn added: the message, then every step's replies, tool calls and results (real, from Claude).
-  const usage = r.usage && { input: r.usage.input, cached: r.usage.cached, output: r.usage.output, steps: r.usage.steps, start: r.usage.start }
+  const usage = r.usage && (({ added, ...u }) => u)(r.usage)
   const turn: Turn = { user: line, tools: r.tools, reply: r.reply || `(${r.error ?? 'no reply'})`, tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
   turns.push(turn)
   turn.meter = meter()
@@ -298,25 +357,19 @@ const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n$
 const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
-// Redrawn when it changes: SEARCH once the model is downloaded, SESSION from NEW to the id once the first
-// message is saved (only then can it be resumed).
+// Redrawn when it changes: MODEL after /model, SESSION from NEW to the id once the first message is saved (only
+// then can it be resumed). The 起動 boot line under it was removed on 2026-12-13 (asked).
 const stripes = orange('╱'.repeat(8))
 const header = () =>
   [
     ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['SEARCH', vectors ? 'HYBRID' : 'KEYWORDS'], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
-    '',
-    // 起動 (boot): what Rime checked on start. The search model is READY once on disk (it loads on first use).
-    ` ${orange('起動')} ${dim('BOOT')}   ${dim('DATABASE ···')} ${green('OK')}   ${dim('SEARCH MODEL ···')} ${
-      !store.vectors ? dim('OFF') : downloading === 'search model' ? blue('DOWNLOADING') : vectors ? green('READY') : red('MISSING')
-    }   ${dim('BACKEND ···')} ${orange('CLAUDE')}`,
   ].join('\n') + '\n\n'
 ui.header(header())
 
-// First run (or a model was deleted): fetch the missing models in the background, one at a time, the search
-// model first. Search is keywords only until it lands; without the reranker retrieval uses the gate alone;
-// without the summary model there are no turn summaries. Offline or failed: try again next start.
+// First run (or the file was deleted): fetch the search model in the background. Search is keywords only until it
+// lands. Offline or failed: try again next start.
 void (async () => {
   if (store.vectors && !vectors) {
     downloading = 'search model'
@@ -325,12 +378,6 @@ void (async () => {
     await download().then(() => (vectors = true), () => {})
     ui.header(header())
     void index()
-  }
-  for (const [m, what] of [[RERANKER, 'reranker'], [SUMMARIZER, 'summary model']] as const) {
-    if (!vectors || has(m)) continue
-    downloading = what
-    showStatus()
-    await fetchModel(m).catch(() => {})
   }
   downloading = ''
   showStatus()

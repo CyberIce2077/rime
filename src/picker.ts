@@ -6,7 +6,7 @@ import { emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { styleText } from 'node:util'
 import type { SessionRow } from './store.ts'
-import { cells, eva02, feed, numeral, orange, orangeDim, telemetry, wrap } from './ui.ts'
+import { cells, eva02, feed, numeral, orange, orangeDim, printable, telemetry, wrap } from './ui.ts'
 
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
 export type PickerOptions = {
@@ -212,7 +212,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
           mode = 'list'
         } else if (key.name === 'escape') mode = 'list'
         else if (key.name === 'backspace') name = name.slice(0, -1)
-        else if (str && !key.ctrl && !key.meta && str >= ' ') name += str
+        else if (printable(str, key)) name += str
         else return
       } else if (key.name === 'return') {
         if (r) return finish(r)
@@ -245,7 +245,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
         query = query.slice(0, -1)
         focus = 'search'
         sel = top = 0
-      } else if (str && !key.ctrl && !key.meta && str >= ' ') {
+      } else if (printable(str, key)) {
         query += str
         focus = 'search'
         sel = top = 0

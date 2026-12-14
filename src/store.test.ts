@@ -219,3 +219,11 @@ test('a message sent during a turn is searchable and in open', () => {
   assert.match(store.open('turn 1') ?? '', /user \(sent during the turn\): use the teal palette/)
   assert.equal(store.search('teal palette').length, 1)
 })
+
+test('settings are kept for every project and updated in place', () => {
+  const store = openStore(':memory:')
+  assert.equal(store.getSetting('model'), undefined)
+  store.setSetting('model', 'opus')
+  store.setSetting('model', 'sonnet')
+  assert.equal(store.getSetting('model'), 'sonnet')
+})

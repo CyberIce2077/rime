@@ -19,7 +19,7 @@ export const hitLine = (h: Hit) => `${h.date} · "${h.title.length > 40 ? h.titl
 
 // Automatic retrieval's relevance gate without a model (test round 2026-12-12, DECISIONS.md): a turn is a
 // candidate when its best cosine + 0.01 × its bm25 passes the cut. Scores per turn (the FTS row is the whole turn).
-// cut: alone (≈34/40 answerable through, noise on ≈6–13/40 no-answer); loose: in front of the reranker, which
+// cut: alone (≈34/40 answerable through, noise on ≈6–13/40 no-answer); loose: in front of the rerank model, which
 // removes the noise, so more answers get through (a message with instructions in it scores lower).
 export const GATE = { bm25: 0.01, cut: 0.72, loose: 0.66 }
 export const gateScore = (c: { cos: number; bm: number }) => c.cos + GATE.bm25 * c.bm
@@ -58,7 +58,11 @@ export function openStore(file: string) {
     -- A turn without pieces is still to be embedded, so backfill resumes where it stopped.
     CREATE TABLE IF NOT EXISTS pieces (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id), model TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS pieces_turn ON pieces(turn_id);
+    -- Rime's own settings, for every project (the model picked with /model).
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `)
+  const getSetting = (key: string) => (db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined)?.value
+  const setSetting = (key: string, value: string) => void db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value)
   // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11) and for real token counts (turns.tokens:
   // what the turn added to the context, from Claude); ALTER for databases made before (fails harmlessly once done).
   for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT', 'turns ADD COLUMN usage TEXT', 'turns ADD COLUMN summary TEXT', 'turns ADD COLUMN meter TEXT']) {
@@ -297,5 +301,5 @@ export function openStore(file: string) {
       })
   }
 
-  return { saveTurn, open, unsummarized, setSummary, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, close: () => db.close() }
+  return { saveTurn, open, unsummarized, setSummary, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, getSetting, setSetting, close: () => db.close() }
 }
