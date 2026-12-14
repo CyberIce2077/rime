@@ -7,8 +7,13 @@ export type Image = { data: string; media: 'image/png' } // a pasted image, base
 // A question Claude asks mid-turn (the ask tool): 2–4 options, each with an optional description and preview;
 // multiSelect: the user may check several. The answer: the chosen options' labels and/or the user's own words, and
 // an optional note; undefined = skipped.
-export type Question = { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
-export type Answer = { picked: string[]; text?: string; note?: string }
+// from: who asks, when it isn't the model (an MCP server's form: its name in the 質問 box's title).
+export type Question = { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[]; from?: string }
+// talk: the user ended the questions to discuss first (協議 LET'S TALK FIRST); text: what they typed, if anything.
+export type Answer = { picked: string[]; text?: string; note?: string; talk?: boolean }
+// The user's answer to a permission request (提訴): approve once, always (remembered for this project), or deny with
+// what to do instead (why). Provider- and UI-independent, like Question.
+export type Decision = { ok: boolean; always?: boolean; why?: string }
 // tokens: what the turn added to the context (the message, every step's output and tool results), from
 // Claude's usage; missing for turns from before real counts, which are estimated.
 // steps: what the turn's steps showed (kanji, row text, time, failed, a thinking step's full summary), kept so
@@ -21,23 +26,29 @@ export const during = (steps: Step[] = []) => steps.flatMap(s => (s.said ? [`use
 // What the turn cost, from Claude: input over all steps, of it cached (read from the cache) and written (cache
 // writes), output (of it thinking), steps, the first step's input, and the SDK's cost estimate at API prices (USD).
 // written, thinking and cost are missing on turns from before 2026-12-13.
-export type Usage = { input: number; cached: number; written?: number; output: number; thinking?: number; steps: number; start: number; cost?: number }
+// models (2026-12-14, for /stats): every model the turn used, by its job (main, explore, ops, rerank, summary); input
+// counts everything read (cached and written included). ms: the turn's wall time, history search included.
+export type ModelTokens = { role: string; model: string; input: number; output: number; cached: number; written: number }
+export type Usage = { input: number; cached: number; written?: number; output: number; thinking?: number; steps: number; start: number; cost?: number; helper?: { input: number; output: number; cost: number }; models?: ModelTokens[]; ms?: number; partial?: boolean } // partial: a cut-off turn, counted from its steps
+// What the turn used, split as shown under each reply (2026-12-14, the user picked MAIN + HELPERS): main = the main
+// model's query (its own model and the SDK's small call), helpers = explore, ops, rerank, summary; cached = the share
+// of all of it read from the cache. Turns from before the per-model record: main + the helpers' total.
+export function turnTokens(u: Usage) {
+  if (!u.models?.length) {
+    const helpers = u.helper ? u.helper.input + u.helper.output : 0
+    return { main: u.input + u.output, helpers, cached: helpers ? undefined : u.cached / Math.max(1, u.input + u.output) } // the helpers' cache share wasn't saved
+  }
+  const sum = (ms: ModelTokens[]) => ms.reduce((n, m) => n + m.input + m.output, 0)
+  const main = sum(u.models.filter(m => m.role === 'main' || m.role === 'sdk'))
+  const helpers = sum(u.models.filter(m => m.role !== 'main' && m.role !== 'sdk'))
+  return { main, helpers, cached: u.models.reduce((n, m) => n + m.cached, 0) / Math.max(1, main + helpers) }
+}
 // id: the turn's handle once saved (`open turn <id>`).
 // summary: one line written by the small model after the turn, sent for turns older than the last few.
 // meter: the sizes line under the reply (groups of KEY:VALUE pairs), saved so a resumed session shows it again.
 export type Turn = { user: string; tools: ToolCall[]; reply: string; tokens?: number; steps?: Step[]; usage?: Usage; meter?: [string, string][][]; id?: number; summary?: string }
 // A past turn found relevant to the message (automatic retrieval), shown under "# Relevant history".
 export type Related = { id: number; date: string; title: string; user: string; reply: string }
-
-// Frozen (no dates, no paths) so it stays in the prompt cache; everything that changes goes in the message.
-export const SYSTEM = `You are Rime, a coding agent working in the user's terminal, in the project folder.
-Each message shows you the project memory, this session's task state and only the last few turns, not the whole history. Older turns are gone from view: relevant ones are shown under "Relevant history"; use recall to search for more, and open to read a past turn or a cut tool output in full by its handle (turn 12, output 34).
-Keep the task state current with update_state (goal, plan, done, todo), so "what is left" can be answered from it. Put decisions and facts every session of this folder needs in the project memory with update_memory. Both replace the whole text.
-Tool output is cut to its start and end; read files in pages with offset. Each bash command needs the user's approval, so prefer read and grep for looking at files. For a big file (a few hundred lines or more), find the part you need with grep and read only that part (offset, limit), instead of reading the whole file again.
-Each step resends the whole conversation, so make independent tool calls in the same step (several reads at once), and put all the changes to a file in one edit call with edits.
-When a decision is the user's to make (real alternatives you can't settle yourself), ask with the ask tool instead of guessing, the recommended option first; don't ask what you can decide.
-To change an existing file, use edit, even for many changes; rewrite it with write only when most of it changes. Everything you write is output, the most expensive part of a step.
-Be brief: the user reads your replies in a terminal.`
 
 export const KEEP_TURNS = 4
 export const SUMMARY_TURNS = 15 // turns before the last KEEP_TURNS sent as one-line summaries (~30 tokens each)
@@ -54,7 +65,13 @@ export const tokens = (s: string) => Math.ceil(s.length / perToken)
 export const calibrate = (chars: number, real: number) => void (perToken = Math.min(4.5, Math.max(1.5, chars / real)))
 
 // handle: the saved output's id, so the elided lines can be opened.
+// A helper's answer, then RAW, then its tool results: saved for open and search, never shown to the main model.
+// (Turns saved before 2026-12-14 have the old name, '[junior tool results]'.)
+export const RAW = '\n\n[helper tool results]\n'
+const RAW_OLD = '\n\n[junior tool results]\n'
 export function cap(output: string, head = 20, tail = 20, handle?: number): string {
+  const raw = output.includes(RAW) ? RAW : output.includes(RAW_OLD) ? RAW_OLD : ''
+  if (raw) output = output.split(raw)[0] + `\n[helper tool results saved${handle ? `: open output ${handle}` : ''}]`
   const lines = output.split('\n')
   if (lines.length <= head + tail) return output
   const open = handle ? `; open output ${handle}` : ''
@@ -83,7 +100,6 @@ export function assemble(memory: string, state: string, turns: Turn[], keep = KE
   const recent = turns.slice(-keep)
   const older = turns.slice(Math.max(0, turns.length - keep - SUMMARY_TURNS), Math.max(0, turns.length - keep)).filter(t => t.summary)
   const parts = {
-    system: SYSTEM,
     memory: `# Project memory\n${memory || '(empty)'}`,
     state: `# Task state\n${state || '(empty)'}`,
     earlier: older.map(t => `turn ${t.id}: ${t.summary}`).join('\n'),
@@ -117,7 +133,9 @@ export function nudge(turns: Turn[], memory = '') {
 export function message(memory: string, state: string, turns: Turn[], line: string, related: Related[] = []) {
   const { parts } = assemble(memory, state, turns)
   const earlier = parts.earlier ? [`# Earlier in this session (open turn <id> for the whole turn)\n${parts.earlier}`] : []
-  const history = related.length ? [`# Relevant history (open turn <id> for the whole turn)\n${related.map(relatedText).join('\n\n')}`] : []
+  // Labelled as background (2026-12-14: in a new session, a past session's answer was read as "my earlier answer" and
+  // the model set out to correct it).
+  const history = related.length ? [`# Relevant history (open turn <id> for the whole turn)\nPast turns found by search, mostly from earlier sessions: background for the message, not this conversation. Use what helps; don't continue or correct them unless the message asks.\n\n${related.map(relatedText).join('\n\n')}`] : []
   const reminder = nudge(turns, memory)
   return [parts.memory, parts.state, ...earlier, ...history, `# Last turns\n${parts.turns || '(none)'}`, `# Message\n${line}`, ...(reminder ? [reminder] : [])].join('\n\n')
 }

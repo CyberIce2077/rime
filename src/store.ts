@@ -5,7 +5,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { getLoadablePath } from 'sqlite-vec'
-import { cap, during, type Related, type Turn } from './context.ts'
+import { cap, during, type ModelTokens, type Related, type Turn, type Usage } from './context.ts'
 
 export type Session = { id: string; turns: Turn[] }
 type ToolRow = Turn['tools'][number]
@@ -197,6 +197,13 @@ export function openStore(file: string) {
     })
   }
   const setSummary = (turnId: number, summary: string) => void db.prepare('UPDATE turns SET summary = ? WHERE id = ?').run(summary, turnId)
+  // Tokens spent on a turn after it was saved (its summary), added to its usage record (for /stats).
+  const addModels = (turnId: number, models: ModelTokens[]) => {
+    const row = db.prepare('SELECT usage FROM turns WHERE id = ?').get(turnId) as { usage: string | null } | undefined
+    if (!row?.usage) return
+    const u = JSON.parse(row.usage) as Usage
+    db.prepare('UPDATE turns SET usage = ? WHERE id = ?').run(JSON.stringify({ ...u, models: [...(u.models ?? []), ...models] }), turnId)
+  }
 
   const rename = (id: string, name: string) => void db.prepare('UPDATE sessions SET name = ? WHERE id = ?').run(name, id)
 
@@ -301,5 +308,5 @@ export function openStore(file: string) {
       })
   }
 
-  return { saveTurn, open, unsummarized, setSummary, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, getSetting, setSetting, close: () => db.close() }
+  return { saveTurn, open, unsummarized, setSummary, addModels, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, getSetting, setSetting, close: () => db.close() }
 }

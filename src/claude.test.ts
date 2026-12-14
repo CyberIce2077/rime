@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyEdits, grep, inside, parsePicks, readView, replace } from './claude.ts'
+import { applyEdits, grep, inside, parsePicks, readView, replace, usedSince } from './claude.ts'
+import { looksRead } from './mcp.ts'
 
 test('replace needs a unique match unless replace_all', () => {
   assert.equal(replace('a b a', 'b', 'c'), 'a c a')
@@ -53,4 +54,20 @@ test('parsePicks reads the rerank model\'s array: valid, unique, at most 3', () 
   assert.deepEqual(parsePicks('Here: [3, 3, 9, 0, 1, 2, 4]', 5), [2, 0, 1])
   assert.deepEqual(parsePicks('[]', 5), [])
   assert.deepEqual(parsePicks('none', 5), [])
+})
+
+test('looksRead: reads run free, writes and unknown tools ask', () => {
+  for (const t of ['outlook_email_search', 'teams_list_chats', 'chat_message_search', 'read_resource', 'get_issue', 'list_issues', 'read_page', 'get_page_text', 'tabs_context_mcp', 'find', 'call_log'])
+    assert.equal(looksRead(t), true, t)
+  for (const t of ['outlook_send_mail', 'save_issue', 'create_draft', 'list_drafts_and_delete', 'download_gmail_attachment', 'navigate', 'computer', 'javascript_tool', 'billing_dry_run', 'teams_send_chat_message', 'mark_thread_spam'])
+    assert.equal(looksRead(t), false, t)
+})
+
+test("usedSince: a kept helper's call is the difference of the SDK's running totals", () => {
+  const u = (i: number, o: number, r: number, w: number) => ({ inputTokens: i, outputTokens: o, cacheReadInputTokens: r, cacheCreationInputTokens: w })
+  const before = { 'claude-haiku-5-5': u(1300, 900, 29_700, 3900) }
+  const after = { 'claude-haiku-5-5': u(1306, 1270, 48_824, 5038) }
+  assert.deepEqual(usedSince(before, after), [{ role: 'ops', model: 'claude-haiku-5-5', input: 20_268, output: 370, cached: 19_124, written: 1138 }])
+  assert.deepEqual(usedSince(after, after), []) // nothing new: nothing recorded
+  assert.equal(usedSince({}, before)[0].input, 34_900) // the first call: everything so far
 })

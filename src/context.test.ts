@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assemble, calibrate, cap, historyTokens, message, nudge, relatedTokens, tokens } from './context.ts'
+import { assemble, calibrate, cap, RAW, turnTokens, historyTokens, message, nudge, relatedTokens, tokens } from './context.ts'
 
 test('cap keeps short output and elides the middle of long output', () => {
   assert.equal(cap('a\nb'), 'a\nb')
@@ -53,6 +53,7 @@ test('relevant history goes after the task state and before the last turns', () 
   assert.ok(!m.includes('x'.repeat(700))) // the reply is cut
   assert.ok(relatedTokens(related) > 250 && relatedTokens(related) < 450) // ~1,100 characters
   assert.ok(!message('', '', [], 'next').includes('Relevant history')) // nothing relevant: no section
+  assert.match(message('', '', [], 'next', [{ id: 3, date: '2026-12-14', title: 't', user: 'u', reply: 'r' }]), /background for the message, not this conversation/) // past sessions aren't "my earlier answer"
 })
 
 test('turns before the last ones go as their one-line summaries, between the state and the last turns', () => {
@@ -107,4 +108,19 @@ test('a message sent during a turn goes to Claude with that turn, in full and in
   assert.ok(one.includes('user: fix the header\nuser (sent during the turn): use blue\n[read index.html]'))
   const brief = assemble('', '', [t, { user: 'q', tools: [], reply: 'a' }]).parts.turns
   assert.ok(brief.includes('user: fix the header\nuser (sent during the turn): use blue\ntools: read index.html (output 9)'))
+})
+
+test("cap never shows a helper's raw tool results, only where they are (old saved marker too)", () => {
+  const out = `3 emails: a, b, c${RAW}${'secret mail body\n'.repeat(50)}`
+  assert.equal(cap(out, 5, 5, 7), '3 emails: a, b, c\n[helper tool results saved: open output 7]')
+  assert.doesNotMatch(cap(out), /secret/)
+  assert.doesNotMatch(cap(`answer\n\n[junior tool results]\n${'secret\n'.repeat(30)}`), /secret/) // saved before the rename
+})
+
+test('turnTokens: main (with the SDK call) and helpers apart, cached share of all; older turns from main + helper', () => {
+  const m = (role: string, input: number, output: number, cached = 0) => ({ role, model: 'x', input, output, cached, written: 0 })
+  const t = turnTokens({ input: 0, cached: 0, output: 0, steps: 2, start: 0, models: [m('rerank', 3200, 10), m('main', 9103, 707, 4202), m('sdk', 1208, 15), m('ops', 29_752, 1158, 19_203)] })
+  assert.deepEqual([t.main, t.helpers, Math.round(t.cached! * 100)], [11_033, 34_120, 52])
+  const old = turnTokens({ input: 10_696, cached: 4975, output: 664, steps: 2, start: 0, helper: { input: 77_403, output: 1425, cost: 0 } })
+  assert.deepEqual([old.main, old.helpers, old.cached], [11_360, 78_828, undefined]) // the helpers' cache share wasn't saved
 })

@@ -10,10 +10,12 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { styleText } from 'node:util'
-import { claudeTurn, EFFORTS, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
-import { assemble, calibrate, cap, historyTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
+import { claudeTurn, EFFORTS, fromConn, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
+import { assemble, calibrate, cap, historyTokens, turnTokens, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL } from './embed.ts'
 import { pickSession, titleCard } from './picker.ts'
+import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
+import { clipboard, connect, connectAll, importClaude, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
 import { GATE, hitLine, openStore } from './store.ts'
 import { alert, bar, blue, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
@@ -25,6 +27,14 @@ const project = process.cwd()
 const home = homedir()
 const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project // as shown
 const store = openStore(join(homedir(), '.rime', 'rime.db'))
+// MCP (Rime owns it, 2026-12-14; nothing from the Claude account: Claude is only the model API): Rime's own servers
+// (~/.rime/mcp.json, imported once from Claude Code's), connected by Rime in the background while the user types.
+const imported = importClaude()
+const mcpOff = () => JSON.parse(store.getSetting('mcp.off') ?? '[]') as string[]
+let conns = connectAll(project, mcpOff())
+// What the ops helpers get this turn: the connected servers.
+const opsServers = async () => (await conns).filter(c => c.status === 'connected').map(fromConn)
+process.on('exit', () => void conns.then(cs => cs.forEach(c => c.client?.close()))) // stdio servers end with their stdin anyway
 
 const dim = (s: string) => styleText('dim', s)
 const count = (s: string) => s.split('\n').length
@@ -93,15 +103,15 @@ let memory = store.getState(project, null) // shared by every session of this pr
 let state = store.getState(project, id) // this session's task state
 const kn = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
 const k = (s: string) => kn(tokens(s))
-// What the turn really cost, from Claude: input over all steps (and how much of it came from the cache).
-// WRITTEN (cache writes) and API_COST (the SDK's estimate at API prices) only on turns saved since 2026-12-13.
-const used = (u: Turn['usage'] & {}) =>
-  `${telemetry([['IN', kn(u.input)], ['CACHED', kn(u.cached)], ...(u.written !== undefined ? [['WRITTEN', kn(u.written)] as [string, string]] : []), ['OUT', kn(u.output)], ['STEPS', u.steps], ...(u.cost !== undefined ? [['API_COST', `$${u.cost.toFixed(2)}`] as [string, string]] : [])])}\n`
-// Under each reply, live and when resumed: what the turn cost, then what the next call sends. Turns saved before
-// the sizes line was (2026-12-13) show only the cost line.
+// Under each reply, live and when resumed (2026-12-14, picked by the user: cost and the sizes breakdown were for
+// testing): MAIN and HELPERS (tokens of the main model and of the helper models, adding up to the turn), CACHED (the
+// share of those tokens read from the cache), TIME last. STEPS was dropped from the line (asked); it and the rest
+// (per model and job, written, the sizes meter) stay saved in rime.db for /stats. TIME only on turns saved since then.
+const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`)
 const stats = (t: Turn) => {
-  const rows = [t.usage && used(t.usage).trimEnd(), t.meter?.map(g => telemetry(g)).join(dim('  //  '))].filter(Boolean)
-  return rows.length ? `${rows.join('\n')}\n\n` : ''
+  if (!t.usage) return ''
+  const n = turnTokens(t.usage)
+  return `${telemetry([['MAIN', kn(n.main)], ['HELPERS', kn(n.helpers)], ...(n.cached !== undefined ? [['CACHED', `${Math.round(n.cached * 100)}%`] as [string, string]] : []), ...(t.usage.ms ? [['TIME', secs(t.usage.ms)] as [string, string]] : [])])}\n\n`
 }
 // Which Claude model does each job (ROLES in claude.ts) and at what effort, picked with /model and kept for every
 // later session: settings model.<role> and effort.<role>.<model> (each model keeps its own effort, asked for
@@ -158,10 +168,94 @@ async function setModel(arg: string) {
   if (isEffort(e)) store.setSetting(`effort.main.${m}`, e)
   decided()
 }
+// /skills (design A, 2026-12-14): every skill the agents can use, Space turns one on or off (saved in settings
+// `skills.off` for every session); the job descriptions (main, ops, explore) are locked on. Tokens: what a skill adds
+// to each call of its agent (always: its text; on demand: its line in the listing).
+const skillsOff = () => JSON.parse(store.getSetting('skills.off') ?? '[]') as string[]
+// 常時 always approve (2026-12-14): what the user allowed for this project, kept in settings `approved.<folder>`.
+const approvedKey = `approved.${project}`
+const approvals = () => JSON.parse(store.getSetting(approvedKey) ?? '[]') as string[]
+const approve = (pattern: string) => void (approvals().includes(pattern) || store.setSetting(approvedKey, JSON.stringify([...approvals(), pattern])))
+async function listSkills() {
+  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/skills opens once Claude has finished.')}\n\n`)
+  const all = [...loadSkills(project), ...(approvals().length ? [approvedSkill(approvals())] : [])].sort((a, b) => Number(!LOCKED.includes(a.name)) - Number(!LOCKED.includes(b.name)))
+  const off = skillsOff()
+  const agentW = Math.max(...all.map(s => s.agents.join(',').length))
+  const rows = all.map(s => {
+    const n = Math.ceil((s.always ? s.body : `- ${s.name}: ${s.description}`).length / 4) // prose: ~4 characters a token (tokens() is tuned to code)
+    return {
+      name: s.name, tokens: n, on: LOCKED.includes(s.name) || !off.includes(s.name), locked: LOCKED.includes(s.name),
+      cols: `${s.agents.join(',').toUpperCase().padEnd(agentW)}  ${(s.always ? 'ALWAYS' : 'ON DEMAND').padEnd(9)}  ${sourceOf(s).padEnd(8)}  ${`~${n}`.padStart(5)}`,
+      rules: [s.denied.length && `DENY:${s.denied.length}`, s.allowed.length && `ALLOW:${s.allowed.length}`].filter(Boolean).join(' '),
+    }
+  })
+  const on = await ui.pickSkills(rows, '~/.rime/skills · .rime/skills')
+  if (!on) return ui.write(rows.map(r => `${r.on ? '✓' : '○'} ${r.name}  ${r.cols}  ${r.rules}`).join('\n') + '\n\n') // piped: the list
+  const next = rows.filter((r, i) => !on[i]).map(r => r.name)
+  const changed = rows.flatMap((r, i) => (r.on !== on[i] ? [[r.name.toUpperCase(), on[i] ? 'ON' : 'OFF'] as [string, string]] : []))
+  store.setSetting('skills.off', JSON.stringify(next))
+  ui.write(`${orangeDim('決定')} ${changed.length ? telemetry(changed) : telemetry([['SKILLS', `${on.filter(Boolean).length}/${rows.length} ON`]])}  ${dim(changed.length ? 'saved for new sessions too' : 'kept')}\n\n`)
+}
+// /mcp (2026-12-14, like Claude Code's, in /skills' style): every server by source, Space on/off (settings `mcp.off`),
+// Enter: a server's tools, or sign in (needs auth) / reconnect (failed).
+const KIND = (c: Conn) => (c.config.url ? (c.config.type === 'sse' ? 'SSE' : 'HTTP') : 'STDIO')
+const mcpNotes = new Map<string, string>() // a server's last problem shown in /mcp (e.g. no token in the clipboard)
+async function mcpRows() {
+  const off = mcpOff()
+  const own = await conns
+  const tools = (names: string[], reads: string[], desc = (_: string) => '') => names.map(n => `${reads.includes(n) ? 'READ' : 'ASK '}  ${n}${desc(n) ? `  ${desc(n)}` : ''}`)
+  const nameW = Math.max(0, ...own.map(c => c.name.length))
+  const counts = (n: number, r: number) => `${`${n} TOOLS`.padEnd(9)}  READ:${r} ASK:${n - r}`
+  return [
+    ...own.map(c => ({
+      section: c.source === 'USER' ? `USER  ${USER_FILE.replace(home, '~')}` : 'PROJECT  .rime/mcp.json', name: c.name.padEnd(nameW), key: c.name, on: c.status !== 'off',
+      cols: `${KIND(c).padEnd(9)}  ${{ connected: 'CONNECTED ', 'needs-auth': 'NEEDS AUTH', failed: 'FAILED    ', off: 'OFF       ' }[c.status]}  ${c.status === 'connected' && needsToken(c.config) ? `NO TOKEN  ENTER:PASTE TOKEN${mcpNotes.has(c.name) ? `  ${mcpNotes.get(c.name)}` : ''}` : c.status === 'connected' ? counts(c.tools.length, c.reads.length) : c.status === 'needs-auth' ? 'ENTER:SIGN IN' : c.status === 'failed' ? `ENTER:RECONNECT  ${c.error ?? ''}` : ''}`,
+      tools: tools(c.tools.map(t => t.name), c.reads, n => c.tools.find(t => t.name === n)?.description?.split('\n')[0] ?? ''),
+    })),
+  ]
+}
+async function mcpAct(key: string, what: 'toggle' | 'enter') {
+  const off = mcpOff()
+  const list = await conns
+  const c = list.find(x => x.name === key)
+  if (what === 'toggle') {
+    const next = off.includes(key) ? off.filter(n => n !== key) : [...off, key]
+    store.setSetting('mcp.off', JSON.stringify(next))
+    if (c) {
+      void c.client?.close()
+      const fresh = next.includes(key) ? { ...c, status: 'off' as const, tools: [], reads: [], client: undefined } : await connect(c.name, c.source, c.config)
+      conns = Promise.resolve(list.map(x => (x === c ? fresh : x)))
+    }
+  } else if (c && c.status === 'connected' && needsToken(c.config)) {
+    // The browser extension's token, from the clipboard (copied on the extension's Manage clients page); never shown.
+    const token = parseToken(clipboard())
+    if (!token) mcpNotes.set(c.name, "the clipboard has no token: click the Playwright extension's icon → Manage clients → copy")
+    else {
+      mcpNotes.delete(c.name)
+      const config = setEnv(c.name, project, TOKEN_ENV, token) ?? c.config
+      void c.client?.close()
+      const fresh = await connect(c.name, c.source, config)
+      conns = Promise.resolve(list.map(x => (x === c ? fresh : x)))
+    }
+  } else if (c && (c.status === 'needs-auth' || c.status === 'failed')) {
+    const fresh = c.status === 'needs-auth' ? await signIn(c.name, c.source, c.config) : await connect(c.name, c.source, c.config)
+    conns = Promise.resolve(list.map(x => (x === c ? fresh : x)))
+  }
+  return mcpRows()
+}
+async function listMcp() {
+  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/mcp opens once Claude has finished.')}\n\n`)
+  const rows = await mcpRows()
+  if (!(await ui.pickMcp(rows, mcpAct))) return ui.write(rows.map(r => `${r.on ? '✓' : '○'} ${r.name}  ${r.cols}`).join('\n') + '\n\n') // piped: the list
+  const now = await mcpRows()
+  ui.write(`${orangeDim('決定')} ${telemetry([['MCP', `${now.filter(r => /CONNECTED /.test(r.cols)).length}/${now.length} CONNECTED`]])}  ${dim('saved for new sessions too')}\n\n`)
+}
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [
   { name: '/exit', desc: 'Exit Rime', run: () => ui.close() },
   { name: '/model', desc: 'Choose the model and effort', run: setModel },
+  { name: '/skills', desc: 'See and turn on or off the skills the agents use', run: listSkills },
+  { name: '/mcp', desc: 'See, sign in to and turn on or off the MCP servers', run: listMcp },
 ]
 
 // The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
@@ -251,7 +345,8 @@ async function summarizeTurns() {
   summarizing = true
   try {
     for (const t of store.unsummarized(id, KEEP_TURNS + SUMMARY_TURNS)) {
-      const line = await summarize(t.text, MODELS[modelOf('summary')].id)
+      const { line, models } = await summarize(t.text, MODELS[modelOf('summary')].id)
+      store.addModels(t.id, models)
       if (!line) continue
       store.setSummary(t.id, line)
       const turn = turns.find(x => x.id === t.id)
@@ -285,6 +380,7 @@ async function handle(line: string, images: Image[] = []) {
   // 第零段: before Claude starts, this project's past turns relevant to the message (not the last turns, which
   // are sent anyway), at most 3, added under "# Relevant history".
   const searched = Date.now()
+  let reranked: ModelTokens[] = [] // the history search's Haiku call, counted with the turn
   ui.activity({ phase: 'running', tool: 'history', since: searched, step: 0, out: 0 }, 0)
   const vector = vectors ? (await embed([line], true).catch(() => []))[0] : undefined
   let related = store.related(line, project, vector, turns.slice(-KEEP_TURNS).map(t => t.id!), 10, GATE.loose)
@@ -297,7 +393,8 @@ async function handle(line: string, images: Image[] = []) {
     // No state yet (Claude often sets it in the turn that asks): the previous message instead, 2026-12-13.
     const goal = state.split('\n').find(l => l.trim())?.trim() ?? turns.at(-1)?.user.slice(0, 300)
     const picked = await pickRelevant(goal ? `${goal}\n${line}` : line, related.map(relatedText), MODELS[modelOf('rerank')].id).catch(() => undefined)
-    related = picked ? picked.map(i => related[i]) : related.filter(r => r.score >= GATE.cut)
+    if (picked) reranked = picked.models
+    related = picked ? picked.picks.map(i => related[i]) : related.filter(r => r.score >= GATE.cut)
   }
   related = related.slice(0, 3)
   recalled = relatedTokens(related)
@@ -314,6 +411,7 @@ async function handle(line: string, images: Image[] = []) {
       tool: (c, seen, ms, failed) =>
         row({ kanji: kanjiFor(c.name), text: `${c.name.toUpperCase()} ${c.input.split('\n')[0]}  LINES:${lines(c)}  MODEL_SEES:${count(seen)}`, ms, ...(failed && { failed }) }),
       ask: ui.ask,
+      approve,
       choose: ui.choose,
       memory: text => store.setState(project, null, (memory = text)),
       state: text => store.setState(project, id, (state = text)),
@@ -329,19 +427,24 @@ async function handle(line: string, images: Image[] = []) {
     },
     abort,
     images,
-    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')) },
+    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')), ops: { servers: await opsServers(), model: MODELS[modelOf('ops')].id, effort: effortOf('ops', modelOf('ops'))! }, skillsOff: skillsOff(), approved: approvals() },
   )
   abort = undefined
   if (r.error) out(`${own()}${alert(' 警告 ')} ${red(r.error)}\n`)
-  if (!r.reply && !r.tools.length) return void ui.write('\n') // nothing happened (e.g. not signed in): nothing to save
+  // Every turn is saved, a cut-off or failed one too (Esc, an error, not signed in: its message, what it did, the calls
+  // it left running, the tokens so far, and the reason in the reply), so no data goes missing (2026-12-14, asked).
+  if (!r.reply && !r.tools.length && !r.error) return void ui.write('\n') // nothing happened at all
   if (r.usage?.start) {
     // sent includes the relevant history
     if (sent.length > 4000 && r.usage.start > fixed) calibrate(sent.length, r.usage.start - fixed)
     else fixed = Math.max(0, r.usage.start - tokens(sent))
   }
   // What the turn added: the message, then every step's replies, tool calls and results (real, from Claude).
-  const usage = r.usage && (({ added, ...u }) => u)(r.usage)
-  const turn: Turn = { user: line, tools: r.tools, reply: r.reply || `(${r.error ?? 'no reply'})`, tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
+  const usage = r.usage && { ...(({ added, ...u }) => u)(r.usage), models: [...reranked, ...(r.usage.models ?? [])], ms: Date.now() - searched }
+  // A cut-off turn says so in the saved reply (2026-12-14: an interrupted turn was saved as "I'll open Teams…" and read
+  // as done by the next turns and by history search).
+  const reply = r.error ? [r.reply, `(${r.error.replace(/\.$/, '')}: the turn stopped here.)`].filter(Boolean).join('\n\n') : r.reply || '(no reply)'
+  const turn: Turn = { user: line, tools: r.tools, reply, tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
   turns.push(turn)
   turn.meter = meter()
   store.saveTurn(id, project, turn, branch)
@@ -355,6 +458,7 @@ async function handle(line: string, images: Image[] = []) {
 const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`rime --resume ${id}`)}\n` : '')
 
 const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
+setAsker(ui.choose) // MCP servers' questions (elicitation) go to the 質問 box
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
 // Redrawn when it changes: MODEL after /model, SESSION from NEW to the id once the first message is saved (only
@@ -367,6 +471,7 @@ const header = () =>
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
   ].join('\n') + '\n\n'
 ui.header(header())
+if (imported) ui.write(`${orangeDim('接続')} ${telemetry([['MCP', `${imported} SERVERS IMPORTED`]])}  ${dim(`from Claude Code to ${USER_FILE.replace(home, '~')}; Rime reads only its own file from now on`)}\n\n`)
 
 // First run (or the file was deleted): fetch the search model in the background. Search is keywords only until it
 // lands. Offline or failed: try again next start.

@@ -9,7 +9,7 @@ import { createInterface, emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { promisify, stripVTControlCharacters, styleText } from 'node:util'
 import type { Activity } from './claude.ts'
-import type { Answer, Image, Question } from './context.ts'
+import type { Answer, Decision, Image, Question } from './context.ts'
 
 // A row of the /model picker: a role (MAIN, EXPLORE…) and the models it can use (label, already styled detail, the
 // effort's index or undefined when the role has no effort); at: the one in use. A row with one option is fixed
@@ -17,6 +17,12 @@ import type { Answer, Image, Question } from './context.ts'
 export type Option = { label: string; detail: string; level?: number }
 export type Choice = { name: string; options: Option[]; at: number }
 export type Picked = { at: number[]; levels: (number | undefined)[][] }
+// A row of /skills: the skill's name, its columns (agents, mode, source, tokens) and rules, on/off, locked (a job
+// description: always on).
+export type SkillRow = { name: string; cols: string; rules: string; tokens: number; on: boolean; locked: boolean }
+// A row of /mcp: its section (USER, PROJECT), name, columns, on/off, and its tools for the detail view.
+export type McpRow = { section: string; name: string; key: string; cols: string; on: boolean; tools: string[] }
+export type McpAct = (key: string, what: 'toggle' | 'enter') => Promise<McpRow[]>
 export type Command = { name: string; desc: string; run: (args: string) => void | Promise<void> } // args: the text after the name
 type Key = { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean }
 // A key that types text. Not DEL (\x7f, what Backspace sends): it passes `>= ' '`, and Backspace at the start of the
@@ -328,10 +334,18 @@ export function lineMove(text: string, cursor: number, dir: -1 | 1) {
 // Steps while Claude works (design C+B 1, 2026-12-12): each thinking block and each tool run is a step,
 // numbered in formal numerals (第壱段 = step 1). The live step is a block at the end of the conversation (a
 // blue spinner, the step in kanji + English, its thinking under it); a finished step becomes one dim row.
-const TOOL_KANJI: Record<string, string> = { read: '解析', grep: '探索', explore: '探査', recall: '検索', history: '検索', open: '参照', write: '書込', edit: '書込', bash: '実行', update_state: '記録', update_memory: '記録', ask: '質問' }
+const TOOL_KANJI: Record<string, string> = { read: '解析', grep: '探索', explore: '探査', ops: '作戦', skill: '技能', recall: '検索', history: '検索', open: '参照', write: '書込', edit: '書込', bash: '実行', update_state: '記録', update_memory: '記録', ask: '質問' }
 export const kanjiFor = (tool: string) => TOOL_KANJI[tool] ?? '実行'
 const step = (n: number) => `第${numeral(n)}段`
 const SPIN = ['◢', '◣', '◤', '◥']
+// /skills' state line: what the skills that are on add to the calls, and where the user's live.
+const kTokens = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
+export const skillFooter = (k: { rows: SkillRow[]; paths: string }) => `~${kTokens(k.rows.reduce((n, r) => n + (r.on ? r.tokens : 0), 0))} TOKENS A CALL · ${k.paths}`
+// /mcp's state line: how many servers are connected and how many wait for a sign-in.
+export const mcpFooter = (rows: McpRow[]) => {
+  const n = (re: RegExp) => rows.filter(r => re.test(r.cols)).length
+  return [`${n(/CONNECTED /)} CONNECTED`, n(/NEEDS AUTH/) && `${n(/NEEDS AUTH/)} NEED SIGN-IN`, n(/FAILED/) && `${n(/FAILED/)} FAILED`, '~/.rime/mcp.json'].filter(Boolean).join(' · ')
+}
 // "2.1 s", "1m 05s"
 export const took = (ms: number) => (ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60_000)}m ${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}s`)
 
@@ -486,10 +500,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       process.exit(0) // input ended: exit now, not when the embedder child goes idle
     })()
     // Nobody to ask: tool requests are denied.
-    const ask = async (name: string, detail: string) => (out.write(`[denied ${name}: ${detail}]\n`), false)
+    const ask = async (name: string, detail: string, _?: string, __?: string): Promise<Decision> => (out.write(`[denied ${name}: ${detail}]\n`), { ok: false })
     const pickModel = async (_: Choice[], __: readonly string[]): Promise<Picked | undefined> => undefined // nobody to pick: /model <name> instead
     const choose = async (qs: Question[]): Promise<(Answer | undefined)[]> => qs.map(() => undefined) // nobody to answer: skipped
-    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
+    const pickSkills = async (_: SkillRow[], __: string): Promise<boolean[] | undefined> => undefined // nobody to pick: the list is printed
+    const pickMcp = async (_: McpRow[], __: McpAct): Promise<boolean | undefined> => undefined // nobody to pick: the list is printed
+    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
   }
 
   let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
@@ -525,7 +541,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // and which row each screen row shows (-1: blank space between the conversation and the input).
   // last: last conversation row on screen; space: screen rows the conversation has
   // A tool request waiting for the user (提訴): ← → choose, Enter confirms, Esc denies.
-  let asking: { name: string; detail: string; yes: boolean; done: (ok: boolean) => void } | undefined
+  // 提訴 (2026-12-14, design A picked: one line): 承認 approve, 常時 always approve (offered when Rime can name what it
+  // would allow: always = that, shown in the 決議 line), 否決 deny; typing selects deny and writes why.
+  // from: who asks, in the title (picked T-A, 2026-12-14): MAIN, or OPS · <server> for a helper's server tool.
+  let asking: { name: string; detail: string; always?: string; from: string; at: number; why: string; done: (d: Decision) => void } | undefined
+  const choices = (a: NonNullable<typeof asking>): ('approve' | 'always' | 'deny')[] => ['approve', ...(a.always ? (['always'] as const) : []), 'deny']
   // Questions from Claude (質問, design A picked 2026-12-13; notes, several questions, multi-select and the framed preview
   // added the same day, like Claude Code's): per question the highlighted row, your own words, the checked options and
   // a note; answers: null until answered, undefined when skipped.
@@ -533,6 +553,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let questioning: { qs: Question[]; i: number; each: Asked[]; noting: boolean; answers: (Answer | undefined | null)[]; done: (a: (Answer | undefined)[]) => void } | undefined
   // The /model picker (design B, 2026-12-13): ↑↓ role, ←→ its model, Tab that model's effort, Enter, Esc.
   let picking: { rows: Choice[]; row: number; names: readonly string[]; done: (p?: Picked) => void } | undefined
+  // /skills (design A, picked 2026-12-14, like Claude Code's): ↑↓, Space on/off, typing searches, Esc closes.
+  let skilling: { rows: SkillRow[]; at: number; search: string; paths: string; done: (on: boolean[]) => void } | undefined
+  // /mcp (2026-12-14, Claude Code's grouping in /skills' style): ↑↓, Space on/off, Enter tools or sign in, Esc.
+  // viewing: the server whose tools are shown; working: what Rime is doing for it (signing in, connecting).
+  let mcping: { rows: McpRow[]; at: number; viewing?: number; working?: string; act: McpAct; done: (ok: boolean) => void } | undefined
+  const skillList = (k: NonNullable<typeof skilling>) => k.rows.flatMap((r, i) => (r.name.toLowerCase().includes(k.search.toLowerCase()) ? [i] : [])) // names, like Claude Code's
   let histAt = history.length // the history entry shown in the input; history.length = the message being written
   // The / command menu, except while ↑↓ browse the history: a recalled `/model` reopened it and the menu took ↑↓, so the
   // history got stuck there (2026-12-13). Enter still runs the recalled command.
@@ -593,20 +619,26 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
     const hint = asking ? 'awaiting decision' : questioning ? 'awaiting your answer' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · esc to interrupt`
-    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exitArmed ? 'Press Ctrl-C again to exit' : picking ? 'choose a model' : 'standby · / for commands')}`
+    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exitArmed ? 'Press Ctrl-C again to exit' : picking ? 'choose a model' : skilling ? skillFooter(skilling) : mcping ? (mcping.working ?? mcpFooter(mcping.rows)) : 'standby · / for commands')}`
     if (asking) {
       // The permission prompt takes the input box's place, between double rules (docs/DESIGN.md).
       // Keys in the title like 履歴 HISTORY 15/15 (↑↓) in the input's top rule (asked for 2026-12-12).
-      const title = `${orangeDim('═══')} ${orange('提訴')} ${styleText('bold', 'REQUEST')} ${styleText('dim', '(←→ ENTER ESC)')} `
+      // One design for everything that asks (picked K-A T-A O-A R-A, 2026-12-14): ↑↓ through a list, who asks in the
+      // title, Rime's own actions as kanji + caps, keys written KEY · KEY · ENTER · ESC · TYPE TO ….
+      const title = `${orangeDim('═══')} ${orange('提訴')} ${styleText('bold', 'REQUEST')} ${styleText('dim', '·')} ${styleText('bold', asking.from)} ${styleText('dim', '(↑↓ · ENTER · ESC · TYPE TO SAY WHY)')} `
       const option = (on: boolean, text: string) => (on ? orange(`❯ ${text}`) : styleText('dim', `  ${text}`))
-      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...requestRows(asking.name, asking.detail, w, Math.max(4, h - 8)))
-      live.push(`${option(asking.yes, '承認 approve')}    ${option(!asking.yes, '否決 deny')}`, orangeDim('═'.repeat(w)))
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...requestRows(asking.name, asking.detail, w, Math.max(4, h - 10)))
+      const label = { approve: '承認 APPROVE', always: '常時 ALWAYS APPROVE', deny: '否決 DENY' }
+      const cs = choices(asking)
+      live.push(...cs.map((c, i) => option(i === asking!.at, label[c])))
+      if (asking.why) live.push(wrap(`  ${orange('WHY:')} ${asking.why}${styleText('dim', '▏')}`, w)[0])
+      live.push(orangeDim('═'.repeat(w)))
     }
     if (picking) {
       // In the input box's place like the 提訴 request, keys in the title (docs/DESIGN.md, design A picked 2026-12-13).
       // One row per role, its model between ◀ ▶ on the selected row, the model's effort beside it (design B, picked
       // 2026-12-13 after "we use multiple models for different things").
-      const title = `${orangeDim('═══')} ${orange('機体')} ${styleText('bold', 'MODEL')}  ${orange('出力')} ${styleText('bold', 'EFFORT')} ${styleText('dim', '(↑↓ ROLE · ←→ MODEL · TAB EFFORT · ENTER ESC)')} `
+      const title = `${orangeDim('═══')} ${orange('機体')} ${styleText('bold', 'MODEL')}  ${orange('出力')} ${styleText('bold', 'EFFORT')} ${styleText('dim', '(↑↓ ROLE · ←→ MODEL · TAB EFFORT · ENTER · ESC)')} `
       const roleW = Math.max(...picking.rows.map(r => cells(r.name)))
       const modelW = Math.max(...picking.rows.flatMap(r => r.options.map(o => cells(o.label))))
       const levelW = Math.max(...picking.names.map(n => n.length)) + 'EFFORT:'.length
@@ -622,6 +654,51 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       }
       live.push(orangeDim('═'.repeat(w)))
     }
+    if (skilling) {
+      // In the input box's place like /model (docs/DESIGN.md, "Skills", design A): search line, one row per skill.
+      const k = skilling
+      const list = skillList(k)
+      const title = `${orangeDim('═══')} ${orange('技能')} ${styleText('bold', 'SKILLS')} ${k.rows.length} ${styleText('dim', '(↑↓ · SPACE ON/OFF · ENTER · ESC · TYPE TO SEARCH)')} `
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), k.search ? `${orange('⌕')} ${k.search}` : styleText('dim', '⌕ search skills…'))
+      const nameW = Math.max(...k.rows.map(r => cells(r.name)))
+      const room = Math.max(3, h - 10) // rows that fit; the list scrolls with the selection
+      const from = Math.min(Math.max(0, k.at - room + 1), Math.max(0, list.length - room))
+      for (const [j, i] of list.slice(from, from + room).entries()) {
+        const r = k.rows[i]
+        const on = from + j === k.at
+        const flag = r.locked ? 'LOCKED' : r.on ? '' : 'OFF'
+        const text = `${r.name.padEnd(nameW)}  ${r.cols}  ${[flag, r.rules].filter(Boolean).join('  ')}`
+        live.push(clip(`${on ? orange('❯') : ' '} ${r.on ? green('✓') : styleText('dim', '○')} ${on ? orange(text) : r.on ? text : styleText('dim', text)}`, w))
+      }
+      if (!list.length) live.push(styleText('dim', '  no skills match'))
+      live.push(orangeDim('═'.repeat(w)))
+    }
+    if (mcping) {
+      // In the input box's place like /skills: sections by source (Claude Code's grouping), one row per server; Enter on
+      // a connected one shows its tools (READ runs freely, ASK goes to the user's approval).
+      const m = mcping
+      const v = m.viewing !== undefined ? m.rows[m.viewing] : undefined
+      const keys = v ? '(↑↓ · ESC BACK)' : '(↑↓ · SPACE ON/OFF · ENTER VIEW / SIGN IN / TOKEN · ESC)'
+      const title = `${orangeDim('═══')} ${orange('接続')} ${styleText('bold', v ? `${v.key.toUpperCase()} ${v.tools.length} TOOLS` : `MCP SERVERS ${m.rows.length}`)} ${styleText('dim', keys)} `
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))))
+      const body: string[] = []
+      let selectedLine = 0
+      if (v) v.tools.forEach((t, i) => (i === m.at && (selectedLine = body.length), body.push(clip(i === m.at ? orange(`❯ ${t}`) : `  ${t.startsWith('READ') ? green('READ') : orange('ASK ')}${styleText('dim', t.slice(4))}`, w))))
+      else
+        m.rows.forEach((r, i) => {
+          if (r.section !== m.rows[i - 1]?.section) {
+            const [head, ...rest] = r.section.split('  ')
+            body.push(`${i ? '\n' : ''}${styleText('bold', orange(head))}  ${styleText('dim', rest.join('  '))}`)
+          }
+          if (i === m.at) selectedLine = body.length
+          const text = `${r.name}  ${r.cols}`
+          body.push(clip(`${i === m.at ? orange('❯') : ' '} ${r.on ? green('✓') : styleText('dim', '○')} ${i === m.at ? orange(text) : r.on ? text : styleText('dim', text)}`, w))
+        })
+      const lines = body.flatMap(l => l.split('\n'))
+      const room = Math.max(3, h - 9) // the list scrolls with the selection
+      const from = Math.min(Math.max(0, selectedLine - room + 2), Math.max(0, lines.length - room))
+      live.push(...lines.slice(from, from + room), orangeDim('═'.repeat(w)))
+    }
     if (questioning) {
       // In the input box's place like the 提訴 request (docs/DESIGN.md, "Question"): with several questions a row of their
       // headers (✓ answered, – skipped), the options (checkboxes when several may be picked), your own answer, the
@@ -630,8 +707,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       const q = qz.qs[qz.i]
       const st = qz.each[qz.i]
       const many = qz.qs.length > 1
-      const keys = `↑↓${many ? ' ←→' : ''} ENTER ESC · N NOTE${q.multiSelect ? ' · SPACE SELECT' : ''} · TYPE TO ANSWER`
-      const title = `${orangeDim('═══')} ${orange('質問')} ${styleText('bold', 'QUESTION')}${many ? styleText('dim', ` ${qz.i + 1}/${qz.qs.length}`) : ''} ${styleText('dim', `(${keys})`)} `
+      const keys = `↑↓${many ? ' · ←→ QUESTIONS' : ''}${q.multiSelect ? ' · SPACE SELECT' : ''} · N NOTE · ENTER · ESC · TYPE TO ANSWER`
+      const title = `${orangeDim('═══')} ${orange('質問')} ${styleText('bold', 'QUESTION')}${many ? styleText('dim', ` ${qz.i + 1}/${qz.qs.length}`) : ''} ${styleText('dim', '·')} ${styleText('bold', (q.from ?? 'MAIN').toUpperCase())} ${styleText('dim', `(${keys})`)} `
       live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))))
       const headerOf = (x: Question, j: number) => clip((x.header || `Q${j + 1}`).toUpperCase(), 12)
       if (many)
@@ -650,7 +727,10 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         left.push({ text: `${n === st.at ? '❯' : ' '} ${n + 1}. ${box}${o.label}`, style: n === st.at ? orange : s => s })
         if (o.description) left.push({ text: `     ${q.multiSelect ? '    ' : ''}${o.description}`, style: s => styleText('dim', s) })
       })
-      left.push(st.at === own && st.typed ? { text: `❯ ${own + 1}. ${st.typed}`, style: orange } : { text: `${st.at === own ? '❯' : ' '} ${own + 1}. Your own answer…`, style: st.at === own ? orange : s => styleText('dim', s) })
+      left.push(st.at === own && st.typed ? { text: `❯ ${own + 1}. ${st.typed}`, style: orange } : { text: `${st.at === own ? '❯' : ' '} ${own + 1}. 自答 YOUR OWN ANSWER…`, style: st.at === own ? orange : s => styleText('dim', s) })
+      // 協議 LET'S TALK FIRST (2026-12-14, picked: a last row): ends all the questions, to discuss instead.
+      const talk = own + 1
+      left.push({ text: '  ─', style: s => orangeDim(s) }, { text: `${st.at === talk ? '❯' : ' '} 協議 LET'S TALK FIRST`, style: st.at === talk ? orange : s => styleText('dim', s) })
       const preview = st.at < own ? (q.options[st.at].preview ?? '').replace(/\t/g, '  ').split('\n').filter((l, n, a) => l || n < a.length - 1).slice(0, Math.max(3, h - 14)) : []
       // A dim orange frame around the preview, width cells wide.
       const frame = (lines: string[], width: number) =>
@@ -668,7 +748,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (st.note || qz.noting) live.push(wrap(`${orange('NOTE:')} ${st.note}${qz.noting ? styleText('dim', '▏ (ENTER KEEP · ESC CLEAR)') : ''}`, w)[0])
       live.push(orangeDim('═'.repeat(w)))
     }
-    const inputRows = asking || picking || questioning ? [] : boxRows(input, w, orange('❯'))
+    const inputRows = asking || picking || skilling || mcping || questioning ? [] : boxRows(input, w, orange('❯'))
     // The top rule: on the left where you are in the history, like Claude Code's "History 100/100"; on the
     // right, while scrolled up, the way back down (click the rule).
     // While editing pulled-back messages, a label in the history's place: they're sent only when queued again.
@@ -676,7 +756,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const left = editing && busy && input ? `${orangeDim('─── ')}${editLabel} ` : histAt < history.length ? `${orangeDim('─── ')}${historyLabel(histAt + 1, history.length)} ` : ''
     const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
     const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
-    if (!asking && !picking && !questioning) live.push(top, ...inputRows, rule)
+    if (!asking && !picking && !skilling && !mcping && !questioning) live.push(top, ...inputRows, rule)
     live.push(wrap(` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`, w)[0]) // one row, cut at the edge
 
     const space = Math.max(0, h - live.length)
@@ -700,7 +780,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
     }
     const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || questioning ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
+    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || questioning ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
   }
 
   // claude: the text is Claude's reply (markdown, styled line by line); anything else is Rime's own and ends a
@@ -844,9 +924,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const close = () => process.exit(0)
 
   function ctrlC() {
-    if (asking) return answer(false)
+    if (asking) return answer({ ok: false })
     if (questioning) return finish() // skips the questions not answered yet
     if (picking) return pickDone(false)
+    if (skilling) return skillsDone()
+    if (mcping) return mcpDone()
     if (input) return set(''), (histAt = history.length), render() // first clears the input, even while responding
     if (busy) return stop()
     if (exitArmed) return close()
@@ -964,8 +1046,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       const qz = questioning
       const q = qz.qs[qz.i]
       const st = qz.each[qz.i]
-      const n = q.options.length + 1
-      const own = st.at === n - 1
+      const n = q.options.length + 2 // the options, your own answer, 協議 let's talk first
+      const own = st.at === q.options.length
+      const talk = st.at === q.options.length + 1
       if (qz.noting) {
         // the note line: typing goes into it until Enter (keep) or Esc (clear)
         if (key.name === 'return') qz.noting = false
@@ -976,7 +1059,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       }
       if (key.name === 'up' || key.name === 'down') st.at = (st.at + (key.name === 'up' ? n - 1 : 1)) % n
       else if ((key.name === 'left' || key.name === 'right') && qz.qs.length > 1) qz.i = (qz.i + (key.name === 'left' ? qz.qs.length - 1 : 1)) % qz.qs.length
-      else if (key.name === 'return') {
+      else if (key.name === 'return' && talk) {
+        // Ends every question; what was typed as an own answer goes along as the start of the talk.
+        qz.answers = qz.answers.map((a, j) => (j === qz.i ? { picked: [], talk: true, ...(st.typed.trim() && { text: st.typed.trim() }) } : a))
+        return finish()
+      } else if (key.name === 'return') {
         const checked = q.multiSelect ? [...st.checked].sort((a, b) => a - b).map(c => q.options[c].label) : []
         const typed = own ? st.typed.trim() : ''
         if (own && !typed && !checked.length) return render() // nothing to send yet
@@ -984,9 +1071,43 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         return answered({ picked, ...(typed && { text: typed }), ...(st.note.trim() && { note: st.note.trim() }) })
       } else if (key.name === 'escape') return answered(undefined)
       else if (own && key.name === 'backspace') st.typed = st.typed.slice(0, -1)
-      else if (!own && str === 'n') qz.noting = true
-      else if (!own && q.multiSelect && str === ' ') void (st.checked.has(st.at) ? st.checked.delete(st.at) : st.checked.add(st.at))
-      else if (printable(str, key)) (st.at = n - 1), (st.typed += str) // typing answers in your own words
+      else if (!own && !talk && str === 'n') qz.noting = true
+      else if (!own && !talk && q.multiSelect && str === ' ') void (st.checked.has(st.at) ? st.checked.delete(st.at) : st.checked.add(st.at))
+      else if (printable(str, key)) (st.at = q.options.length), (st.typed += str) // typing answers in your own words
+      return render()
+    }
+    if (mcping) {
+      const m = mcping
+      if (m.working) return // signing in or connecting: wait (Ctrl+C still closes)
+      const n = m.viewing !== undefined ? m.rows[m.viewing].tools.length : m.rows.length
+      if ((key.name === 'up' || key.name === 'down') && n) m.at = (m.at + (key.name === 'up' ? n - 1 : 1)) % n
+      else if (key.name === 'escape' && m.viewing !== undefined) (m.at = m.viewing), (m.viewing = undefined)
+      else if (key.name === 'escape') return mcpDone()
+      else if (m.viewing === undefined && (str === ' ' || key.name === 'return') && m.rows[m.at]) {
+        const r = m.rows[m.at]
+        const what = str === ' ' ? 'toggle' : 'enter'
+        if (what === 'enter' && /CONNECTED /.test(r.cols) && !/PASTE TOKEN/.test(r.cols)) return (m.viewing = m.at), (m.at = 0), render()
+        m.working = what === 'toggle' ? `${r.on ? 'turning off' : 'connecting'} ${r.key}…` : /PASTE TOKEN/.test(r.cols) ? `saving ${r.key}'s token from the clipboard…` : /NEEDS AUTH/.test(r.cols) ? `signing in to ${r.key}: finish in the browser (3 min)…` : `connecting ${r.key}…`
+        void m.act(r.key, what).then(rows => {
+          if (mcping !== m) return
+          m.rows = rows
+          m.working = undefined
+          render()
+        })
+      }
+      return render()
+    }
+    if (skilling) {
+      const k = skilling
+      const list = skillList(k)
+      if ((key.name === 'up' || key.name === 'down') && list.length) k.at = (k.at + (key.name === 'up' ? list.length - 1 : 1)) % list.length
+      else if (str === ' ') {
+        const r = k.rows[list[k.at]]
+        if (r && !r.locked) r.on = !r.on
+      } else if (key.name === 'return' || (key.name === 'escape' && !k.search)) return skillsDone()
+      else if (key.name === 'escape') (k.search = ''), (k.at = 0)
+      else if (key.name === 'backspace') (k.search = k.search.slice(0, -1)), (k.at = 0)
+      else if (printable(str, key)) (k.search += str), (k.at = 0)
       return render()
     }
     if (picking) {
@@ -1008,8 +1129,13 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       return render()
     }
     if (asking) {
-      if (key.name === 'left' || key.name === 'right' || key.name === 'tab') asking.yes = !asking.yes
-      else if (key.name === 'return' || key.name === 'escape') answer(key.name === 'return' && asking.yes)
+      const cs = choices(asking)
+      const deny = cs.length - 1
+      if (key.name === 'up' || key.name === 'down' || key.name === 'tab') asking.at = (asking.at + (key.name === 'up' ? cs.length - 1 : 1)) % cs.length
+      else if (key.name === 'escape') answer({ ok: false })
+      else if (key.name === 'return') answer(cs[asking.at] === 'deny' ? { ok: false, ...(asking.why.trim() && { why: asking.why.trim() }) } : { ok: true, ...(cs[asking.at] === 'always' && { always: true }) })
+      else if (key.name === 'backspace') asking.why = asking.why.slice(0, -1)
+      else if (printable(str, key)) (asking.at = deny), (asking.why += str) // typing says why (and what to do instead)
       return render()
     }
     if (busy && key.name === 'escape') return stop()
@@ -1064,11 +1190,13 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   }
 
   // The answer stays in the transcript as the 決議 (decision): a green 承認 or red 否決 badge.
-  function answer(ok: boolean) {
-    const done = asking!.done
+  function answer(d: Decision) {
+    const a = asking!
     asking = undefined
-    write(`${orangeDim('決議')} ${ok ? `${onGreen(' 承認 ')} approved` : `${onError(' 否決 ')} denied`}\n`)
-    done(ok)
+    const what = styleText('dim', clip(`${a.name.toUpperCase()} ${a.detail.split('\n')[0]}`, 60))
+    const line = d.always ? `${onGreen(' 常時 ')} always approved  ${styleText('dim', a.always ?? '')}` : d.ok ? `${onGreen(' 承認 ')} approved  ${what}` : `${onError(' 否決 ')} denied  ${d.why ? telemetry([['WHY', clip(d.why, 80)]]) : what}`
+    write(`${orangeDim('決議')} ${line}\n`)
+    a.done(d)
   }
   // The current question answered (undefined: skipped): on to the next one not answered yet, or finish.
   function answered(a: Answer | undefined) {
@@ -1086,8 +1214,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     questioning = undefined
     const answers = qz.answers.map(a => (a === null ? undefined : a))
     for (const [j, a] of answers.entries()) {
-      const value = !a ? 'SKIPPED' : [a.picked.map(p => p.toUpperCase()).join(' + '), a.text && clip(a.text, 60)].filter(Boolean).join(' · ')
-      write(`${orangeDim('回答')} ${telemetry([[clip((qz.qs[j].header || (qz.qs.length > 1 ? `Q${j + 1}` : 'ANSWER')).toUpperCase(), 12), value], ...(a?.note ? [['NOTE', clip(a.note, 60)] as [string, string]] : [])])}\n`)
+      // R-A: every outcome a badge: green 回答 answered, blue 協議 talk first, dim 省略 skipped.
+      const head = clip((qz.qs[j].header || (qz.qs.length > 1 ? `Q${j + 1}` : 'ANSWER')).toUpperCase(), 12)
+      const value = !a ? 'SKIPPED' : a.talk ? `LET'S TALK FIRST${a.text ? ` · ${clip(a.text, 60)}` : ''}` : [a.picked.map(p => p.toUpperCase()).join(' + '), a.text && clip(a.text, 60)].filter(Boolean).join(' · ')
+      const badge = !a ? styleText('dim', ' 省略 ') : a.talk ? onBlue(' 協議 ') : onGreen(' 回答 ')
+      const pairs = telemetry([[head, value], ...(a?.note ? [['NOTE', clip(a.note, 60)] as [string, string]] : [])])
+      write(`${orangeDim('回答')} ${badge} ${a ? pairs : styleText('dim', `${head}:SKIPPED`)}\n`)
     }
     qz.done(answers)
   }
@@ -1104,6 +1236,32 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     render()
     p.done(ok ? { at: p.rows.map(r => r.at), levels: p.rows.map(r => r.options.map(o => o.level)) } : undefined)
   }
+  function mcpDone() {
+    const m = mcping!
+    mcping = undefined
+    render()
+    m.done(true)
+  }
+  // Resolves when closed; act: what Space (toggle) and Enter (sign in, reconnect) do, returning the rows after.
+  const pickMcp = (rows: McpRow[], act: McpAct) =>
+    new Promise<boolean | undefined>(done => {
+      mcping = { rows, at: 0, act, done }
+      scroll = 0
+      render()
+    })
+  function skillsDone() {
+    const k = skilling!
+    skilling = undefined
+    render()
+    k.done(k.rows.map(r => r.on))
+  }
+  // Resolves with every row's on/off when closed (Space changes count, like Claude Code's). paths: where skills live.
+  const pickSkills = (rows: SkillRow[], paths: string) =>
+    new Promise<boolean[] | undefined>(done => {
+      skilling = { rows: rows.map(r => ({ ...r })), at: 0, search: '', paths, done }
+      scroll = 0
+      render()
+    })
   // Resolves with each row's model and every option's effort, or undefined when cancelled. names: the effort levels.
   const pickModel = (rows: Choice[], names: readonly string[]) =>
     new Promise<Picked | undefined>(done => {
@@ -1111,9 +1269,10 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       scroll = 0
       render()
     })
-  const ask = (name: string, detail: string) =>
-    new Promise<boolean>(done => {
-      asking = { name, detail, yes: true, done }
+  // always: what 常時 would allow, as the 決議 line shows it (none: no 常時 choice, e.g. a chained shell command).
+  const ask = (name: string, detail: string, always?: string, from = 'MAIN') =>
+    new Promise<Decision>(done => {
+      asking = { name, detail, always, from: from.toUpperCase(), at: 0, why: '', done }
       scroll = 0
       render()
     })
@@ -1130,5 +1289,5 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
   // Shown by the next redraw (the timer redraws 10 times a second while responding). n: the live step's number.
   const setActivity = (a: Activity, n: number) => activity.set(a, n)
-  return { write, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, choose, activity: setActivity, take }
+  return { write, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, choose, activity: setActivity, take }
 }
