@@ -924,7 +924,15 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (line !== null) lines.push(line)
     }
     pendingMd = !!pending && (claude || (!parts.length && pendingMd))
-    render()
+    drawSoon()
+  }
+  // Writes in the same moment share one frame: a resumed session replays hundreds of saved pieces, and drawing each one
+  // scrolled the whole conversation past from the top (2026-12-15: 387 frames, 1.8 MB, to open a 7-turn session).
+  let drawing = false
+  function drawSoon() {
+    if (drawing) return
+    drawing = true
+    setImmediate(() => ((drawing = false), render()))
   }
 
   const set = (s: string) => {
