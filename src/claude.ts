@@ -4,7 +4,6 @@
 // every tool output passes through Rime and is capped before the model sees it. Within a turn the SDK
 // runs its own loop (steps append); between turns Rime rebuilds the prompt.
 // ponytail: no per-step stubbing (maxTurns: 1 + sessionStore) yet; add when browser screenshots land.
-import { execFile } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -15,6 +14,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { approvedSkill, APPROVED, bashPattern, forAgent, loadSkills, type Skill } from './skills.ts'
 import { looksRead, type Conn } from './mcp.ts'
+import { BASH_MAX, BASH_TIMEOUT, readJob, run, startJob } from './jobs.ts'
 import { cap, page, RAW, repeats, type Answer, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
 
 // Every SDK call: no claude.ai connectors, no Claude Code auto memory, 5-minute cache (reasons at the main query), and
@@ -62,7 +62,6 @@ export const DEFAULT_MODEL: ModelName = ROLES.main.model
 export const DEFAULT_EFFORT: Effort = ROLES.main.effort
 export const EXPLORER = MODELS[ROLES.explore.model].id
 const READ_LINES = 500 // a read shows this many lines from offset; the model pages with offset
-const BASH_TIMEOUT = 120_000
 
 // input/cached/output: the whole turn. start: what the first step sent (Rime's call plus the SDK's fixed
 // part); added: what the turn's steps added on top (replies, tool calls, tool results).
@@ -169,14 +168,6 @@ export function applyEdits(text: string, changes: Change[]) {
     }
   }, text)
 }
-
-const run = (command: string, cwd: string, signal: AbortSignal) =>
-  new Promise<string>(done =>
-    execFile('bash', ['-c', command], { cwd, timeout: BASH_TIMEOUT, maxBuffer: 64 << 20, signal }, (err, stdout, stderr) => {
-      const code = err ? ` (exit ${(err as { code?: unknown }).code ?? err.message})` : ''
-      done(stripVTControlCharacters(`${stdout}${stderr}`).trimEnd() + (code ? `\n[exited${code}]` : ''))
-    }),
-  )
 
 // A pasted image goes in the message it was pasted into only; later turns see its [Image #n] placeholder.
 const userMessage = (text: string, images: Image[] = []): SDKUserMessage => ({
@@ -618,8 +609,8 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           writeFileSync(full, applyEdits(readFileSync(full, 'utf8'), changes))
           return changes.length > 1 ? `edited (${changes.length} changes)` : 'edited'
         })),
-      tool('bash', 'Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines.',
-        { command: z.string() },
+      tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. For what runs longer or keeps running (a deploy, a build, a watcher, a dev server, a file conversion), set background: it runs on across turns, you get a job number, read its output or stop it with the job tool, and Rime tells you when it ends.`,
+        { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional() },
         wrap('bash', a => a.command, async a => {
           // Said plainly: the main model read "denied" as "hands off this file" and stopped editing it (2026-12-12).
           if (main.denied('bash', a.command)) throw new Error("Rime's skills don't allow this command. Don't try another way; tell the user.")
@@ -630,8 +621,11 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
             if (!d.ok)
               throw new Error(d.why ? `the user declined to run this command and said: "${d.why}". Do what they said instead.` : "the user declined to run this command. Only this command was refused, not the files it touches or the task; if you don't know why, ask the user.")
           }
-          return run(a.command, cwd, abort.signal)
+          return a.background ? startJob(a.command, cwd) : run(a.command, cwd, abort.signal, (a.timeout ?? BASH_TIMEOUT / 1000) * 1000)
         }, s => cap(s, 50, 50))),
+      tool('job', 'A background job started with bash: what it printed since you last looked, and whether it is still running; stop: true ends it and everything it started. Output is cut to its first and last 50 lines.',
+        { id: z.number().int(), stop: z.boolean().optional() },
+        wrap('job', a => `${a.id}${a.stop ? ' stop' : ''}`, a => readJob(a.id, a.stop), s => cap(s, 50, 50))),
       ...(explorer ? [tool('explore', 'Ask a faster model to look through the project files (it can read and grep) and answer a question: where something is handled, how a part works, what to change. Only its answer comes back, so your own context stays small. Use it instead of several reads and greps; read yourself only the lines you then edit.',
         { question: z.string() },
         wrap('explore', a => a.question, async a => {
@@ -710,7 +704,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         cwd,
         tools: [], // no built-in tools
         mcpServers: { rime: server },
-        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill'].map(t => `mcp__rime__${t}`),
+        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill'].map(t => `mcp__rime__${t}`),
         strictMcpConfig: true,
         settingSources: [], // ~/.claude/settings.json can't change model, tools or hooks
         // Connectors: ~75k tokens of schemas per step otherwise. Auto memory: Claude Code's MEMORY.md for this
@@ -784,7 +778,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         const u = m.usage
         const input = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
         const thinking = Object.values(m.modelUsage).reduce((n, x) => n + (x.thinkingTokens ?? 0), 0)
-        usage = { input, cached: u.cache_read_input_tokens, written: u.cache_creation_input_tokens, output: u.output_tokens, thinking, steps: m.num_turns, start, cost: m.total_cost_usd + helper.cost, added: last.input + last.output - start, ...(helper.cost && { helper }), models: [...tokensOf('main', m.modelUsage).map(x => (x.model === model ? x : { ...x, role: 'sdk' })), ...helpers] }
+        usage = { input, cached: u.cache_read_input_tokens, written: u.cache_creation_input_tokens, output: u.output_tokens, thinking, steps: now.step, start, cost: m.total_cost_usd + helper.cost, added: last.input + last.output - start, ...(helper.cost && { helper }), models: [...tokensOf('main', m.modelUsage).map(x => (x.model === model ? x : { ...x, role: 'sdk' })), ...helpers] }
         if (m.subtype === 'error_max_turns') stopped ??= { handover: `STEP LIMIT ${MAX_STEPS}` }
         else if (m.subtype !== 'success') error ??= m.errors.join(' ') || m.subtype
         close() // the CLI exits once its input ends

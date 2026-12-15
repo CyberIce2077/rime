@@ -335,7 +335,7 @@ export function lineMove(text: string, cursor: number, dir: -1 | 1) {
 // Steps while the main model works (design C+B 1, 2026-12-12): each thinking block and each tool run is a step,
 // numbered in formal numerals (第壱段 = step 1). The live step is a block at the end of the conversation (a
 // blue spinner, the step in kanji + English, its thinking under it); a finished step becomes one dim row.
-const TOOL_KANJI: Record<string, string> = { read: '解析', grep: '探索', explore: '探査', ops: '作戦', skill: '技能', recall: '検索', history: '検索', open: '参照', write: '書込', edit: '書込', bash: '実行', update_state: '記録', update_memory: '記録', ask: '質問' }
+const TOOL_KANJI: Record<string, string> = { read: '解析', grep: '探索', explore: '探査', ops: '作戦', skill: '技能', recall: '検索', history: '検索', open: '参照', write: '書込', edit: '書込', bash: '実行', job: '監視', update_state: '記録', update_memory: '記録', ask: '質問' }
 export const kanjiFor = (tool: string) => TOOL_KANJI[tool] ?? '実行'
 const step = (n: number) => `第${numeral(n)}段`
 const SPIN = ['◢', '◣', '◤', '◥']
@@ -517,7 +517,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const pickMode = async (_: string, __: { label: string; detail: string }[], ___: number): Promise<number | undefined> => undefined // piped: /permissions <mode>
     const pickToggles = async (_: string, __: { label: string; detail: string }[], ___: boolean[]): Promise<boolean[] | undefined> => undefined // piped: the settings are printed
     const setDanger = (_: string) => {}
-    return { write: (text: string) => void out.write(text), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
+    return { write: (text: string) => void out.write(text), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[], send: (_: string) => {} }
   }
 
   let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
@@ -881,6 +881,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   }
   // The waiting messages, for the main model's next step: as typed (for the transcript), in full, with their images.
   const take = () => queue.splice(0).map(line => ({ line, full: expand(line, pastes), images: consume(line) }))
+  // A message from Rime itself (a background job ended, 2026-12-15): sent like one of the user's, now when idle, or with
+  // the next tool while the main model works (or after a screen like /model closes, at the next turn).
+  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning ? (queue.push(line), render()) : submit(line, true))
   // ↑: the last waiting message back into the input (above what's being typed), to edit or clear.
   const unqueue = () => queue.length && (set([queue.pop()!, input].filter(Boolean).join('\n')), (editing = true))
   // Esc / Ctrl+C while responding: stop, and every waiting message goes back into the input instead of being sent.
@@ -1383,5 +1386,5 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
   // Shown by the next redraw (the timer redraws 10 times a second while responding). n: the live step's number.
   const setActivity = (a: Activity, n: number) => activity.set(a, n)
-  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: setActivity, take }
+  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: setActivity, take, send }
 }

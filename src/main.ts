@@ -13,6 +13,7 @@ import { styleText } from 'node:util'
 import { claudeTurn, EFFORTS, fromConn, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
 import { assemble, calibrate, cap, historyTokens, turnTokens, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL } from './embed.ts'
+import { jobsNote, onJobEnd } from './jobs.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
 import { addServer, clipboard, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
@@ -493,7 +494,7 @@ async function handle(line: string, images: Image[] = [], auto = false) {
   recalled = relatedTokens(related)
   showStatus()
   row({ kanji: '検索', text: related.length ? `HISTORY  ${related.length} HIT${related.length > 1 ? 'S' : ''}  TOKENS:${recalled}` : 'HISTORY  NONE', ms: Date.now() - searched, pre: true })
-  const sent = message(memory, state, turns, line, related)
+  const sent = message(memory, state, turns, line, related, jobsNote())
   const r = await claudeTurn(
     sent,
     project,
@@ -563,6 +564,12 @@ const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n$
 
 const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
 setAsker(ui.choose) // MCP servers' questions (elicitation) go to the 質問 box
+// A background job ended: a line for the user, and the main model is told (a new turn when idle, like Claude Code;
+// with the next tool while it works).
+onJobEnd(j => {
+  ui.write(`${orangeDim('監視')} ${telemetry([[`JOB ${j.id}`, `ENDED ${j.how}`]])}  ${dim(clip(j.command.split('\n')[0], 60))}\n\n`)
+  ui.send(`(From Rime, not the user) Background job ${j.id} ended ${j.how}: ${clip(j.command.split('\n')[0], 120)}. Read its output with the job tool and carry on or report.`)
+})
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
 // Redrawn when it changes: MODEL after /model, SESSION from NEW to the id once the first message is saved (only

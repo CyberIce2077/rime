@@ -133,14 +133,14 @@ export function nudge(turns: Turn[], memory = '') {
 // Stable → changing, so the cache keeps working: memory, state, summaries of the turns before the last ones
 // (one line added per turn), related turns (new every message), the last turns, the message, and the
 // state reminder when it's due.
-export function message(memory: string, state: string, turns: Turn[], line: string, related: Related[] = []) {
+export function message(memory: string, state: string, turns: Turn[], line: string, related: Related[] = [], jobs = '') {
   const { parts } = assemble(memory, state, turns)
   const earlier = parts.earlier ? [`# Earlier in this session (open turn <id> for the whole turn)\n${parts.earlier}`] : []
   // Labelled as background (2026-12-14: in a new session, a past session's answer was read as "my earlier answer" and
   // the model set out to correct it).
   const history = related.length ? [`# Relevant history (open turn <id> for the whole turn)\nPast turns found by search, mostly from earlier sessions: background for the message, not this conversation. Use what helps; don't continue or correct them unless the message asks.\n\n${related.map(relatedText).join('\n\n')}`] : []
   const reminder = nudge(turns, memory)
-  return [parts.memory, parts.state, ...earlier, ...history, `# Last turns\n${parts.turns || '(none)'}`, `# Message\n${line}`, ...(reminder ? [reminder] : [])].join('\n\n')
+  return [parts.memory, parts.state, ...earlier, ...history, `# Last turns\n${parts.turns || '(none)'}`, ...(jobs ? [jobs] : []), `# Message\n${line}`, ...(reminder ? [reminder] : [])].join('\n\n')
 }
 export const relatedTokens = (related: Related[]) => (related.length ? tokens(related.map(relatedText).join('\n\n')) : 0)
 
