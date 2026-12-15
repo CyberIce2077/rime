@@ -1,7 +1,7 @@
 // Full-screen terminal UI like Claude Code's: the alternate screen (so exiting restores the terminal
 // exactly as it was), the conversation on top, the input pinned to the bottom, the mouse wheel scrolling
 // the conversation, mouse selection that copies on release, and "/" opening a command menu above the input.
-import { listJobs, stopJob, type JobView } from './jobs.ts'
+import { leaveJobs, listJobs, stopJob, type JobView } from './jobs.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -436,6 +436,8 @@ export const runtime = (ms: number) => {
   const s = Math.floor(ms / 1000)
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`
 }
+// Exiting with jobs running (E-A): Rime's own actions as kanji + caps, like 承認 APPROVE.
+const EXIT_CHOICES = [['停止', 'STOP THEM AND EXIT'], ['放置', 'LEAVE THEM RUNNING AND EXIT'], ['残留', 'STAY']] as const
 // S-B: at the right of the status line, before the bypass sign, while a job runs.
 export const jobsSign = (running: number) => `${orange('監視')} ${telemetry([['JOBS', `${running} RUNNING`]])} ${styleText('dim', '↓')}`
 
@@ -619,6 +621,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // The jobs panel (↓ on an empty input): the list, or one job (viewing: its id).
   let jobbing: { at: number; viewing?: number } | undefined
   let jobsTimer: NodeJS.Timeout | undefined
+  // Exiting with jobs running (E-A, picked 2026-12-15): the 退出 EXIT box, like a 提訴 request.
+  let exiting: { at: number } | undefined
   let mcping: { rows: McpRow[]; at: number; viewing?: number; working?: string; act: McpAct; done: (ok: boolean) => void } | undefined
   const skillList = (k: NonNullable<typeof skilling>) => k.rows.flatMap((r, i) => (r.name.toLowerCase().includes(k.search.toLowerCase()) ? [i] : [])) // names, like Claude Code's
   let histAt = history.length // the history entry shown in the input; history.length = the message being written
@@ -681,8 +685,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
-    const hint = asking ? 'awaiting decision' : questioning ? 'awaiting your answer' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · esc to interrupt`
-    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exitArmed ? 'Press Ctrl-C again to exit' : picking ? 'choose a model' : skilling ? skillFooter(skilling) : mcping ? (mcping.working ?? mcpFooter(mcping.rows)) : 'standby · / for commands')}`
+    const hint = asking || exiting ? 'awaiting decision' : questioning ? 'awaiting your answer' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · esc to interrupt`
+    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exiting ? 'awaiting decision' : exitArmed ? 'Press Ctrl-C again to exit' : picking ? 'choose a model' : skilling ? skillFooter(skilling) : mcping ? (mcping.working ?? mcpFooter(mcping.rows)) : 'standby · / for commands')}`
     if (asking) {
       // The permission prompt takes the input box's place, between double rules (docs/DESIGN.md).
       // Keys in the title like 履歴 HISTORY 15/15 (↑↓) in the input's top rule (asked for 2026-12-12).
@@ -801,6 +805,18 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         live.push(orangeDim('═'.repeat(w)))
       }
     }
+    if (exiting && !asking && !questioning) {
+      // In the input box's place like a 提訴 request (E-A): the running jobs, then what to do with them.
+      const run = listJobs().filter(j => j.state === 'run')
+      const t = `${orangeDim('═══')} ${orange('退出')} ${styleText('bold', 'EXIT')} ${styleText('dim', '·')} ${styleText('bold', 'RIME')} ${styleText('dim', '(↑↓ · ENTER · ESC)')} `
+      live.push(t + orangeDim('═'.repeat(Math.max(0, w - cells(t)))), `${run.length} job${run.length === 1 ? '' : 's'} still running. They stop when Rime exits:`)
+      const tw = Math.min(32, Math.max(0, ...run.map(j => cells(j.title))))
+      const room = Math.max(1, h - 12)
+      for (const j of run.slice(0, room)) { const name = clip(j.title, tw); live.push(wrap(`  ${jobBadge('run')} ${name}${' '.repeat(tw - cells(name))}  ${telemetry([['JOB', j.id], ['TIME', runtime(j.ms)]])}`, w)[0]) }
+      if (run.length > room) live.push(styleText('dim', `  … and ${run.length - room} more (↓ in the input shows them all)`))
+      EXIT_CHOICES.forEach(([k, e], i) => live.push(i === exiting!.at ? orange(`❯ ${k} ${e}`) : `  ${k} ${e}`))
+      live.push(orangeDim('═'.repeat(w)))
+    }
     if (questioning) {
       // In the input box's place like the 提訴 request (docs/DESIGN.md, "Question"): with several questions a row of their
       // headers (✓ answered, – skipped), the options (checkboxes when several may be picked), your own answer, the
@@ -852,7 +868,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (st.note || qz.noting) live.push(wrap(`${orange('NOTE:')} ${st.note}${qz.noting ? styleText('dim', '▏ (ENTER KEEP · ESC CLEAR)') : ''}`, w)[0])
       live.push(orangeDim('═'.repeat(w)))
     }
-    const inputRows = asking || picking || skilling || mcping || moding || questioning || jobbing ? [] : boxRows(input, w, orange('❯'))
+    const inputRows = asking || picking || skilling || mcping || moding || questioning || jobbing || exiting ? [] : boxRows(input, w, orange('❯'))
     // The top rule: on the left where you are in the history, like Claude Code's "History 100/100"; on the
     // right, while scrolled up, the way back down (click the rule).
     // While editing pulled-back messages, a label in the history's place: they're sent only when queued again.
@@ -860,7 +876,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const left = editing && busy && input ? `${orangeDim('─── ')}${editLabel} ` : histAt < history.length ? `${orangeDim('─── ')}${historyLabel(histAt + 1, history.length)} ` : ''
     const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
     const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
-    if (!asking && !picking && !skilling && !mcping && !moding && !questioning && !jobbing) live.push(top, ...inputRows, rule)
+    if (!asking && !picking && !skilling && !mcping && !moding && !questioning && !jobbing && !exiting) live.push(top, ...inputRows, rule)
     // One row, cut at the edge. The bypass sign is placed by column (CHA), not padded, and ends 2 columns short of the
     // rule: padded to the full width, Terminal.app showed an empty row under the status line (2026-12-15).
     const running = listJobs().filter(j => j.state === 'run').length
@@ -889,7 +905,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
     }
     const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || moding || questioning || jobbing ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
+    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || moding || questioning || jobbing || exiting ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
   }
 
   // claude: the text is the main model's reply (markdown, styled line by line); anything else is Rime's own and ends a
@@ -956,7 +972,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const take = () => queue.splice(0).map(line => ({ line, full: expand(line, pastes), images: consume(line) }))
   // A message from Rime itself (a background job ended, 2026-12-15): sent like one of the user's, now when idle, or with
   // the next tool while the main model works (or after a screen like /model closes, at the next turn).
-  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning || jobbing ? (queue.push(line), render()) : submit(line, true))
+  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting ? (queue.push(line), render()) : submit(line, true))
   // ↑: the last waiting message back into the input (above what's being typed), to edit or clear.
   const unqueue = () => queue.length && (set([queue.pop()!, input].filter(Boolean).join('\n')), (editing = true))
   // Esc / Ctrl+C while responding: stop, and every waiting message goes back into the input instead of being sent.
@@ -1038,11 +1054,30 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     } else return
     render()
   }
-  const close = () => process.exit(0)
+  // /exit or Ctrl+C twice: with jobs running, ask first (E-A); otherwise exit at once.
+  const close = () => {
+    if (exiting) return
+    if (!listJobs().some(j => j.state === 'run')) return process.exit(0)
+    exitArmed = false
+    exiting = { at: 0 }
+    scroll = 0
+    render()
+  }
+  // The choice leaves its 決定 line (saved, so a resumed session shows how Rime was left), then exits or stays.
+  function exitDone(i: number) {
+    const n = listJobs().filter(j => j.state === 'run').length
+    const them = `${n} job${n === 1 ? '' : 's'}`
+    exiting = undefined
+    if (i === 0) return void (write(`${orangeDim('決定')} ${onError(' 停止 ')} ${styleText('dim', `${them} stopped · Rime exited`)}\n\n`), process.exit(0))
+    if (i === 1) return void (leaveJobs(process.cwd()), write(`${orangeDim('決定')} ${onGreen(' 放置 ')} ${styleText('dim', `${them} left running · output in ~/.rime/jobs/ · Rime exited`)}\n\n`), process.exit(0))
+    write(`${orangeDim('決定')} ${styleText('dim', ' 残留 ')} ${styleText('dim', `stayed · ${them} still running`)}\n\n`)
+    render()
+  }
 
   function ctrlC() {
     if (asking) return answer({ ok: false })
     if (questioning) return finish() // skips the questions not answered yet
+    if (exiting) return exitDone(2) // no to all: stay
     if (picking) return pickDone(false)
     if (skilling) return skillsDone()
     if (mcping) return mcpDone()
@@ -1264,6 +1299,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       else if (key.name === 'return') answer(cs[asking.at] === 'deny' ? { ok: false, ...(asking.why.trim() && { why: asking.why.trim() }) } : { ok: true, ...(cs[asking.at] === 'always' && { always: true }) })
       else if (key.name === 'backspace') asking.why = asking.why.slice(0, -1)
       else if (printable(str, key)) (asking.at = deny), (asking.why += str) // typing says why (and what to do instead)
+      return render()
+    }
+    if (exiting && !questioning) {
+      if (key.name === 'up' || key.name === 'down') exiting.at = (exiting.at + (key.name === 'up' ? EXIT_CHOICES.length - 1 : 1)) % EXIT_CHOICES.length
+      else if (key.name === 'return') return exitDone(exiting.at)
+      else if (key.name === 'escape') return exitDone(2) // no to this one: stay
       return render()
     }
     if (jobbing && !questioning) {

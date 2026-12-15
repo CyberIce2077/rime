@@ -13,12 +13,12 @@ import { styleText } from 'node:util'
 import { claudeTurn, EFFORTS, fromConn, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
 import { assemble, calibrate, cap, historyTokens, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL } from './embed.ts'
-import { jobsNote, onJobEnd } from './jobs.ts'
+import { attachJobs, jobsNote, onJobChange } from './jobs.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
 import { addServer, clipboard, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
 import { GATE, hitLine, openStore } from './store.ts'
-import { ADD, alert, kn, redrawStats, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
+import { ADD, alert, kn, redrawStats, runtime, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
@@ -553,16 +553,18 @@ const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n$
 
 const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
 setAsker(ui.choose) // MCP servers' questions (elicitation) go to the 質問 box
-// A background job ended: a line for the user, and the main model is told (a new turn when idle, like Claude Code;
-// with the next tool while it works).
-// Stopped by the user (X in the jobs panel): a 決定 line, and the main model hears it in the next message (# Background
-// jobs) instead of being woken for it; stopped by the main model: its own tool row says so.
-onJobEnd(j => {
-  const what = clip(j.what ?? j.command.split('\n')[0], 60)
-  if (j.by === 'model') return
-  if (j.by === 'user') return ui.write(`${orangeDim('決定')} ${telemetry([[`JOB ${j.id}`, 'STOPPED']])}  ${dim(what)}\n\n`)
-  ui.write(`${orangeDim('監視')} ${telemetry([[`JOB ${j.id}`, `ENDED ${j.how}`]])}  ${dim(what)}\n\n`)
-  ui.send(`(From Rime, not the user) Background job ${j.id} ended ${j.how}: ${clip(j.what ?? j.command.split('\n')[0], 120)}. Read its output with the job tool and carry on or report.`)
+// A line in the chat for every change to a job (C-A, picked 2026-12-15 from docs/exit-drafts.ts): 決定 when the user did
+// it, 監視 when the job or the main model did. The main model hears every change in its next message (# Background jobs)
+// and is woken only when a job ends or fails by itself while Rime is open (a new turn when idle, like Claude Code).
+onJobChange(e => {
+  const time: [string, string] = ['TIME', runtime(e.ms)]
+  const name = clip(e.title, 60)
+  const line = (kanji: string, what: string, pairs: [string, string][], note = '') => ui.write(`${orangeDim(kanji)} ${telemetry([[`JOB ${e.id}`, what], ...pairs])}  ${dim(name + (note ? ` · ${note}` : ''))}\n\n`)
+  if (e.kind === 'started') return line('監視', 'STARTED', [], `${e.title === e.command.split('\n')[0] ? '' : `${clip(e.command.split('\n')[0], 60)} · `}by MAIN`)
+  if (e.kind === 'attached') return line('監視', 'ATTACHED', [time], 'left running last time, found again')
+  if (e.kind === 'stopped') return e.by === 'user' ? line('決定', 'STOPPED BY YOU', [time], 'X in the jobs panel') : line('監視', 'STOPPED BY MAIN', [time], 'the job tool')
+  line('監視', e.kind === 'failed' ? 'FAILED' : 'ENDED', [time, ['EXIT', e.exit]], e.away ? 'while Rime was closed' : '')
+  if (!e.away) ui.send(`(From Rime, not the user) Background job ${e.id} ${e.kind} (exit ${e.exit}): ${clip(e.title, 120)}. Read its output with the job tool and carry on or report.`)
 })
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
@@ -623,6 +625,7 @@ else {
   ui.write(transcript(turns))
 }
 ui.recorder(recordChat)
+attachJobs(project) // jobs left running here last time (放置 at exit): back in the list, with an ATTACHED line
 if (imported) ui.write(`${orangeDim('接続')} ${telemetry([['MCP', `${imported} SERVERS IMPORTED`]])}  ${dim(`from Claude Code to ${USER_FILE.replace(home, '~')}; Rime reads only its own file from now on`)}\n\n`)
 showContext()
 void index().then(summarizeTurns)
