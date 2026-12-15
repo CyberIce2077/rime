@@ -541,6 +541,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let status = '' // what runs in the background (the search model), after the hint; coloured by the caller
   let statusTimer: NodeJS.Timeout | undefined
   let corner = '' // right-aligned above the input, where Claude Code shows the effort (the context meter)
+  const NOTICE_MS = 2000 // a short confirmation's time on screen, like CLIPBOARD:COPIED
   let notice = '' // shown in the corner's place for a few seconds, e.g. "copied 12 chars to clipboard"
   let noticeTimer: NodeJS.Timeout | undefined
   let sel: { a: Point; b: Point } | undefined // mouse selection, in rendered rows (stays on the text when it scrolls)
@@ -629,8 +630,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const rule = orangeDim('─'.repeat(w))
     // Notices (already coloured) take the corner's place; the clipboard hint (design A, 2026-12-12: the header's
     // KEY:VALUE caps look) sits left of the sync rate.
-    const clipHint = imageInClipboard ? telemetry([['CLIPBOARD', 'IMAGE'], ['CTRL+V', 'PASTE']]) : ''
-    const right = [notice || clipHint, corner].filter(Boolean).join('   ')
+    const right = [notice, corner].filter(Boolean).join('   ')
     // Always there (blank until something shows), so the input box never moves when a notice appears.
     live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
     const inputTop = live.length + 1
@@ -757,7 +757,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         left.push({ text: `${n === st.at ? '❯' : ' '} ${n + 1}. ${box}${o.label}`, style: n === st.at ? orange : s => s })
         if (o.description) left.push({ text: `     ${q.multiSelect ? '    ' : ''}${o.description}`, style: s => styleText('dim', s) })
       })
-      left.push(st.at === own && st.typed ? { text: `❯ ${own + 1}. ${st.typed}`, style: orange } : { text: `${st.at === own ? '❯' : ' '} ${own + 1}. 自答 YOUR OWN ANSWER…`, style: st.at === own ? orange : s => styleText('dim', s) })
+      // No choices (e.g. /mcp's paste question, 2026-12-15): no number and a plainer placeholder ("1." looked like a bug).
+      const n = own ? `${own + 1}. ` : ''
+      left.push(st.at === own && st.typed ? { text: `❯ ${n}${st.typed}`, style: orange } : { text: `${st.at === own ? '❯' : ' '} ${n}自答 ${own ? 'YOUR OWN ANSWER' : 'PASTE OR TYPE HERE'}…`, style: st.at === own ? orange : s => styleText('dim', s) })
       // 協議 LET'S TALK FIRST (2026-12-14, picked: a last row): ends all the questions, to discuss instead.
       const talk = own + 1
       left.push({ text: '  ─', style: s => orangeDim(s) }, { text: `${st.at === talk ? '❯' : ' '} 協議 LET'S TALK FIRST`, style: st.at === talk ? orange : s => styleText('dim', s) })
@@ -895,10 +897,10 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // closed: after this nothing draws (a late render, e.g. the chat saved on exit, drew Rime over the terminal again)
   process.on('exit', () => (closed = true) && out.write(`\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
 
-  function notify(text: string) {
+  function notify(text: string, ms = NOTICE_MS) {
     notice = text
     clearTimeout(noticeTimer)
-    noticeTimer = setTimeout(() => ((notice = ''), render()), 2000) // 2 s, like every short confirmation
+    noticeTimer = setTimeout(() => ((notice = ''), render()), ms)
     render()
   }
 
@@ -1366,7 +1368,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
 
   const checkClipboard = async () => {
     const has = await hasClipboardImage()
-    if (has !== imageInClipboard) (imageInClipboard = has), render()
+    if (has === imageInClipboard) return
+    imageInClipboard = has
+    // A new image in the clipboard: said for 3× as long as a short confirmation, then gone (it stayed for good before,
+    // 2026-12-15, asked). Ctrl+V pastes it either way.
+    if (has) notify(telemetry([['CLIPBOARD', 'IMAGE'], ['CTRL+V', 'PASTE']]), NOTICE_MS * 3)
+    else render()
   }
   setInterval(checkClipboard, 2000).unref()
   void checkClipboard()
