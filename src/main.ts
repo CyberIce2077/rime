@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Rime: Claude (Agent SDK, the user's own login) behind a Claude-style terminal UI, with sessions in SQLite
+// Rime: a model backend (today Claude through the Agent SDK, the user's own login) behind a Claude Code-style terminal UI, with sessions in SQLite
 // and hybrid search (keywords + embeddings) over them. Each call sends system + project memory + task
 // state + last turns with capped tool output, never the full history.
 // Usage: rime                  start a new session
@@ -15,9 +15,9 @@ import { assemble, calibrate, cap, historyTokens, turnTokens, type ModelTokens, 
 import { download, embed, hasModel, MODEL } from './embed.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
-import { clipboard, connect, connectAll, importClaude, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
+import { addServer, clipboard, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
 import { GATE, hitLine, openStore } from './store.ts'
-import { alert, bar, blue, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
+import { ADD, alert, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
@@ -44,8 +44,8 @@ const lines = (t: ToolCall) => Number((t.name === 'write' && t.output.match(/^wr
 // seen: what the model got (later turns see every old output capped like this).
 const toolLine = (t: ToolCall, seen = cap(t.output, OLD_LINES, OLD_LINES)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry([['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
 // Saved steps come back as the rows they were (turns from before steps were saved show their tool lines).
-// Claude's steps count from 1 (第壱段); Rime's own step before them (the history search) is 第零段.
-// A message sent during the turn isn't a step: it shows as the message it was (❯), where Claude got it.
+// The main model's steps count from 1 (第壱段); Rime's own step before them (the history search) is 第零段.
+// A message sent during the turn isn't a step: it shows as the message it was (❯), where the main model got it.
 const isStep = (s: Step) => !s.pre && !s.said
 const stepNumber = (steps: Step[], i: number) => (steps[i].pre ? 0 : steps.slice(0, i + 1).filter(isStep).length)
 const stepRows = (t: Turn) => t.steps!.map((s, i) => s.said ? `\n${echo(s.text)}` : stepRow(stepNumber(t.steps!, i), s.kanji, s.text, s.ms, (process.stdout.columns || 80) - 1, s.failed) + '\n').join('') + '\n'
@@ -98,6 +98,7 @@ if (args[0] === '--resume') {
 const id = resumed?.id ?? randomUUID()
 let vectors = store.vectors && hasModel()
 const turns: Turn[] = resumed?.turns ?? []
+let chatSaved = !!resumed && store.chat(id).length > 0 // the conversation is in rime.db (table chat): the session can be resumed
 
 let memory = store.getState(project, null) // shared by every session of this project
 let state = store.getState(project, id) // this session's task state
@@ -113,7 +114,7 @@ const stats = (t: Turn) => {
   const n = turnTokens(t.usage)
   return `${telemetry([['MAIN', kn(n.main)], ['HELPERS', kn(n.helpers)], ...(n.cached !== undefined ? [['CACHED', `${Math.round(n.cached * 100)}%`] as [string, string]] : []), ...(t.usage.ms ? [['TIME', secs(t.usage.ms)] as [string, string]] : [])])}\n\n`
 }
-// Which Claude model does each job (ROLES in claude.ts) and at what effort, picked with /model and kept for every
+// Which model does each job (ROLES in claude.ts) and at what effort, picked with /model and kept for every
 // later session: settings model.<role> and effort.<role>.<model> (each model keeps its own effort, asked for
 // 2026-12-13). Search stays the local embedder (shown, not selectable).
 const roles = Object.keys(ROLES) as Role[]
@@ -143,7 +144,7 @@ const rolesLine = () => telemetry(roles.map(r => [ROLES[r].label, `${modelOf(r).
 async function setModel(arg: string) {
   const [m, e] = arg.toLowerCase().split(/\s+/).filter(Boolean) as [ModelName | undefined, string | undefined]
   if (!m) {
-    if (abort) return ui.write(`${alert(' 警告 ')} ${red('/model opens once Claude has finished.')}\n\n`) // it takes the input box's place
+    if (abort) return ui.write(`${alert(' 警告 ')} ${red('/model opens once the main model has finished.')}\n\n`) // it takes the input box's place
     const rows = roles.map(r => ({
       name: ROLES[r].label,
       at: choices(r).indexOf(modelOf(r)),
@@ -177,7 +178,7 @@ const approvedKey = `approved.${project}`
 const approvals = () => JSON.parse(store.getSetting(approvedKey) ?? '[]') as string[]
 const approve = (pattern: string) => void (approvals().includes(pattern) || store.setSetting(approvedKey, JSON.stringify([...approvals(), pattern])))
 async function listSkills() {
-  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/skills opens once Claude has finished.')}\n\n`)
+  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/skills opens once the main model has finished.')}\n\n`)
   const all = [...loadSkills(project), ...(approvals().length ? [approvedSkill(approvals())] : [])].sort((a, b) => Number(!LOCKED.includes(a.name)) - Number(!LOCKED.includes(b.name)))
   const off = skillsOff()
   const agentW = Math.max(...all.map(s => s.agents.join(',').length))
@@ -207,6 +208,7 @@ async function mcpRows() {
   const nameW = Math.max(0, ...own.map(c => c.name.length))
   const counts = (n: number, r: number) => `${`${n} TOOLS`.padEnd(9)}  READ:${r} ASK:${n - r}`
   return [
+    { section: '', name: 'ADD SERVER', key: ADD, on: true, cols: mcpNotes.get(ADD) ?? 'paste a command, URL or JSON from its instructions', tools: [] },
     ...own.map(c => ({
       section: c.source === 'USER' ? `USER  ${USER_FILE.replace(home, '~')}` : 'PROJECT  .rime/mcp.json', name: c.name.padEnd(nameW), key: c.name, on: c.status !== 'off',
       cols: `${KIND(c).padEnd(9)}  ${{ connected: 'CONNECTED ', 'needs-auth': 'NEEDS AUTH', failed: 'FAILED    ', off: 'OFF       ' }[c.status]}  ${c.status === 'connected' && needsToken(c.config) ? `NO TOKEN  ENTER:PASTE TOKEN${mcpNotes.has(c.name) ? `  ${mcpNotes.get(c.name)}` : ''}` : c.status === 'connected' ? counts(c.tools.length, c.reads.length) : c.status === 'needs-auth' ? 'ENTER:SIGN IN' : c.status === 'failed' ? `ENTER:RECONNECT  ${c.error ?? ''}` : ''}`,
@@ -214,7 +216,41 @@ async function mcpRows() {
     })),
   ]
 }
+// + ADD SERVER (2026-12-14; the user left the design to me: paste what the server's instructions give, Rime asks the
+// rest in the 質問 box): parse the line, confirm the name and where it's for, save, connect (a remote one signs in).
+// 協議 LET'S TALK FIRST here (no model is asking): close /mcp and hand it to the main model (picked 2026-12-15).
+let mcpTalked = false
+const talkInstead = (typed = '') => void ((mcpTalked = true), ui.prefill(`Help me add an MCP server: ${typed}`.trimEnd() + (typed ? '' : ' ')))
+async function addFromMcp() {
+  mcpNotes.delete(ADD)
+  const [line] = await ui.choose([{ from: 'RIME', header: 'SERVER', question: "Paste the server's command, URL, `claude mcp add …` line or JSON from its instructions.", options: [] }])
+  if (line?.talk) return talkInstead(line.text)
+  const text = line?.text ?? ''
+  if (!text) return
+  const parsed = parseServerLine(text)
+  if (!parsed) return void mcpNotes.set(ADD, `couldn't read that: ${clip(text, 40)}`)
+  const kind = parsed.config.url ? (parsed.config.type === 'sse' ? 'SSE' : 'HTTP') : 'STDIO'
+  const what = parsed.config.url ?? [parsed.config.command, ...(parsed.config.args ?? [])].join(' ')
+  const [name, scope] = await ui.choose([
+    { from: 'RIME', header: 'NAME', question: `${kind}: ${clip(what, 60)}\nName it:`, options: [{ label: parsed.name, description: 'from what you pasted (type another to rename)' }] },
+    { from: 'RIME', header: 'SCOPE', question: 'For which projects?', options: [{ label: 'ALL PROJECTS', description: '~/.rime/mcp.json' }, { label: 'THIS PROJECT', description: folder }] },
+  ])
+  if (name?.talk || scope?.talk) return talkInstead(text)
+  if (!name || !scope) return
+  const chosen = (name.text ?? name.picked[0] ?? parsed.name).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
+  try {
+    addServer(chosen, parsed.config, scope.picked[0] === 'THIS PROJECT' ? 'project' : 'all', project)
+  } catch (e) {
+    return void mcpNotes.set(ADD, (e as Error).message)
+  }
+  const source = scope.picked[0] === 'THIS PROJECT' ? ('PROJECT' as const) : ('USER' as const)
+  let conn = await connect(chosen, source, parsed.config)
+  if (conn.status === 'needs-auth') conn = await signIn(chosen, source, parsed.config)
+  conns = Promise.resolve([...(await conns), conn])
+  ui.write(`${orangeDim('決定')} ${telemetry([['MCP', chosen.toUpperCase()], [kind, conn.status === 'connected' ? `CONNECTED  ${conn.tools.length} TOOLS` : conn.status.toUpperCase()]])}  ${dim(`saved in ${USER_FILE.replace(home, '~')}`)}\n\n`)
+}
 async function mcpAct(key: string, what: 'toggle' | 'enter') {
+  if (key === ADD) return (await addFromMcp(), mcpRows())
   const off = mcpOff()
   const list = await conns
   const c = list.find(x => x.name === key)
@@ -244,29 +280,61 @@ async function mcpAct(key: string, what: 'toggle' | 'enter') {
   return mcpRows()
 }
 async function listMcp() {
-  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/mcp opens once Claude has finished.')}\n\n`)
+  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/mcp opens once the main model has finished.')}\n\n`)
   const rows = await mcpRows()
-  if (!(await ui.pickMcp(rows, mcpAct))) return ui.write(rows.map(r => `${r.on ? '✓' : '○'} ${r.name}  ${r.cols}`).join('\n') + '\n\n') // piped: the list
-  const now = await mcpRows()
+  if (!(await ui.pickMcp(rows, mcpAct))) return ui.write(rows.filter(r => r.key !== ADD).map(r => `${r.on ? '✓' : '○'} ${r.name}  ${r.cols}`).join('\n') + '\n\n') // piped: the list
+  if (mcpTalked) return void (mcpTalked = false) // handed over to the main model: the input holds the message
+  const now = (await mcpRows()).filter(r => r.key !== ADD) // the + ADD SERVER row isn't a server
   ui.write(`${orangeDim('決定')} ${telemetry([['MCP', `${now.filter(r => /CONNECTED /.test(r.cols)).length}/${now.length} CONNECTED`]])}  ${dim('saved for new sessions too')}\n\n`)
+}
+// /permissions (2026-12-14, picked: the mode only; bypass saved per project or everywhere): 標準 NORMAL asks before
+// anything that isn't a read (提訴); 全承認 BYPASS approves every request without asking (skills' DENY rules still
+// block, questions (質問) still ask), with a hazard line above the input and PERMISSIONS:BYPASS in the header.
+const BYPASS_HERE = `permissions.bypass.${project}`
+const BYPASS_ALL = 'permissions.bypass.all'
+const bypassMode = () => (store.getSetting(BYPASS_ALL) === 'on' ? 'EVERYWHERE' : store.getSetting(BYPASS_HERE) === 'on' ? 'THIS PROJECT' : '')
+const showBypass = () => ui.danger(bypassMode() ? `${bypassMode()}, SAVED · /permissions to change` : '')
+// The 提訴 request, or in bypass an approval without asking that still leaves its 決議 line.
+const ask = (name: string, detail: string, always?: string, from?: string) =>
+  bypassMode()
+    ? (ui.write(`${orangeDim('決議')} ${alert(' 全承認 ')} auto-approved  ${dim(clip(`${name.toUpperCase()} ${detail.split('\n')[0]}`, 70))}${from ? dim(` · ${from}`) : ''}\n`), Promise.resolve({ ok: true }))
+    : ui.ask(name, detail, always, from)
+const MODES = ['normal', 'project', 'all'] as const
+async function permissions(arg: string) {
+  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/permissions opens once the main model has finished.')}\n\n`)
+  const now = store.getSetting(BYPASS_ALL) === 'on' ? 2 : store.getSetting(BYPASS_HERE) === 'on' ? 1 : 0
+  const typed = MODES.indexOf(arg.trim().toLowerCase() as (typeof MODES)[number])
+  if (arg.trim() && typed < 0) return ui.write(`${alert(' 警告 ')} ${red(`Unknown mode ${arg.trim()}.`)} Modes: ${MODES.join(', ')}.\n\n`)
+  const i = typed >= 0 ? typed : await ui.pickMode(`${orange('権限')} ${styleText('bold', 'PERMISSIONS')} ${dim('·')} ${styleText('bold', 'THIS PROJECT')}`, [
+    { label: '標準 NORMAL', detail: 'reads run freely, the rest asks (提訴)' },
+    { label: '全承認 BYPASS · THIS PROJECT', detail: 'every request approved without asking, in this folder, saved' },
+    { label: '全承認 BYPASS · EVERYWHERE', detail: 'every request approved without asking, every project and session, saved' },
+  ], now)
+  if (i === undefined) return ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', ['NORMAL', 'BYPASS · THIS PROJECT', 'BYPASS · EVERYWHERE'][now]]])}  ${dim('kept')}\n\n`)
+  store.setSetting(BYPASS_ALL, i === 2 ? 'on' : 'off')
+  store.setSetting(BYPASS_HERE, i === 1 ? 'on' : 'off')
+  showBypass()
+  ui.header(header())
+  ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', ['NORMAL', 'BYPASS · THIS PROJECT', 'BYPASS · EVERYWHERE'][i]]])}  ${dim(i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
 }
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [
   { name: '/exit', desc: 'Exit Rime', run: () => ui.close() },
   { name: '/model', desc: 'Choose the model and effort', run: setModel },
   { name: '/skills', desc: 'See and turn on or off the skills the agents use', run: listSkills },
-  { name: '/mcp', desc: 'See, sign in to and turn on or off the MCP servers', run: listMcp },
+  { name: '/mcp', desc: 'See, add, sign in to and turn on or off the MCP servers', run: listMcp },
+  { name: '/permissions', desc: 'Ask before actions, or approve everything (bypass)', run: permissions },
 ]
 
 // The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
-// schemas): ~2.2k (measured 2026-12-13), so the sync rate shows from the start. After each call, Claude's real
+// schemas): ~2.2k (measured 2026-12-13), so the sync rate shows from the start. After each call, the backend's real
 // count of the first step corrects the estimates: a big message sets the characters per token, a small one
 // (mostly the fixed part) the fixed part.
 let fixed = 2200
 let recalled = 0 // tokens of relevant history the last call carried (automatic retrieval)
 
 // What the next call sends (the fixed part + project memory + task state + last turns) against what an
-// append-only agent would carry by now (the fixed part + every turn in full, real counts where Claude gave them).
+// append-only agent would carry by now (the fixed part + every turn in full, real counts where the backend gave them).
 function sizes() {
   const { parts, kept } = assemble(memory, state, turns)
   const sends = fixed + tokens(message(memory, state, turns, '')) + recalled
@@ -377,7 +445,7 @@ async function handle(line: string, images: Image[] = []) {
   const steps: Step[] = []
   const row = (s: Step) => (steps.push(s), out(own() + stepRow(stepNumber(steps, steps.length - 1), s.kanji, s.text, s.ms, width(), s.failed) + '\n'), (afterRow = true))
   abort = new AbortController()
-  // 第零段: before Claude starts, this project's past turns relevant to the message (not the last turns, which
+  // 第零段: before the main model starts, this project's past turns relevant to the message (not the last turns, which
   // are sent anyway), at most 3, added under "# Relevant history".
   const searched = Date.now()
   let reranked: ModelTokens[] = [] // the history search's Haiku call, counted with the turn
@@ -390,7 +458,7 @@ async function handle(line: string, images: Image[] = []) {
     // The task state's goal line first, so "open it in my browser" means this task's "it": tested on the user's
     // first real session (2026-12-12), a game turn "open the game in my browser" fell from 0.98 to 0.17 while a
     // question about the game asked on purpose stayed at 0.99.
-    // No state yet (Claude often sets it in the turn that asks): the previous message instead, 2026-12-13.
+    // No state yet (the main model often sets it in the turn that asks): the previous message instead, 2026-12-13.
     const goal = state.split('\n').find(l => l.trim())?.trim() ?? turns.at(-1)?.user.slice(0, 300)
     const picked = await pickRelevant(goal ? `${goal}\n${line}` : line, related.map(relatedText), MODELS[modelOf('rerank')].id).catch(() => undefined)
     if (picked) reranked = picked.models
@@ -407,10 +475,10 @@ async function handle(line: string, images: Image[] = []) {
     {
       activity: a => ui.activity(a, steps.filter(isStep).length + 1),
       thought: (summary, ms) => row({ kanji: '思考', text: headline(summary), ms, thought: summary }),
-      text: s => (afterRow && ((afterRow = false), out('\n')), out(s, true)), // Claude's markdown, styled
+      text: s => (afterRow && ((afterRow = false), out('\n')), out(s, true)), // The main model's markdown, styled
       tool: (c, seen, ms, failed) =>
         row({ kanji: kanjiFor(c.name), text: `${c.name.toUpperCase()} ${c.input.split('\n')[0]}  LINES:${lines(c)}  MODEL_SEES:${count(seen)}`, ms, ...(failed && { failed }) }),
-      ask: ui.ask,
+      ask,
       approve,
       choose: ui.choose,
       memory: text => store.setState(project, null, (memory = text)),
@@ -439,7 +507,7 @@ async function handle(line: string, images: Image[] = []) {
     if (sent.length > 4000 && r.usage.start > fixed) calibrate(sent.length, r.usage.start - fixed)
     else fixed = Math.max(0, r.usage.start - tokens(sent))
   }
-  // What the turn added: the message, then every step's replies, tool calls and results (real, from Claude).
+  // What the turn added: the message, then every step's replies, tool calls and results (real, from the backend).
   const usage = r.usage && { ...(({ added, ...u }) => u)(r.usage), models: [...reranked, ...(r.usage.models ?? [])], ms: Date.now() - searched }
   // A cut-off turn says so in the saved reply (2026-12-14: an interrupted turn was saved as "I'll open Teams…" and read
   // as done by the next turns and by history search).
@@ -467,11 +535,11 @@ const stripes = orange('╱'.repeat(8))
 const header = () =>
   [
     ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length ? id.slice(0, 8) : 'NEW']])}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length || chatSaved ? id.slice(0, 8) : 'NEW'], ...(bypassMode() ? [['PERMISSIONS', 'BYPASS'] as [string, string]] : [])])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
   ].join('\n') + '\n\n'
 ui.header(header())
-if (imported) ui.write(`${orangeDim('接続')} ${telemetry([['MCP', `${imported} SERVERS IMPORTED`]])}  ${dim(`from Claude Code to ${USER_FILE.replace(home, '~')}; Rime reads only its own file from now on`)}\n\n`)
+showBypass()
 
 // First run (or the file was deleted): fetch the search model in the background. Search is keywords only until it
 // lands. Offline or failed: try again next start.
@@ -490,6 +558,33 @@ void (async () => {
 
 // A resumed session opens with a title card, like an episode's: 第参話 = this folder's 3rd session.
 if (resumed) ui.write(`${titleCard(store.sessions(project).find(r => r.id === id)!, (process.stdout.columns || 80) - 1)}\n\n`)
-ui.write(transcript(turns))
+// The conversation is saved as shown (table chat, 2026-12-15: the user: "everything in the rime chat should go in the
+// db" — commands, their output, approvals, answers and notices were lost on resume, which rebuilt only the turns).
+// Pieces are joined while they're the same kind and saved every 500 ms and on exit. Resuming replays them; a session
+// from before (no chat saved) is rebuilt from its turns once and that is saved, so it's complete from then on.
+const pending: { text: string; md: boolean }[] = []
+let flushTimer: NodeJS.Timeout | undefined
+function flushChat() {
+  flushTimer = undefined
+  if (!pending.length) return
+  const pieces = pending.splice(0)
+  store.addChat(id, project, branch, pieces)
+  if (!chatSaved) (chatSaved = true), ui.header(header()) // saved: the session can be resumed now
+}
+const recordChat = (text: string, md: boolean) => {
+  if (!text) return // nothing shown: no session is started by an empty write
+  const last = pending.at(-1)
+  if (last && last.md === md) last.text += text
+  else pending.push({ text, md })
+  flushTimer ??= setTimeout(flushChat, 500)
+}
+process.on('exit', flushChat)
+if (chatSaved) for (const p of store.chat(id)) ui.write(p.text, p.md)
+else {
+  ui.recorder(recordChat)
+  ui.write(transcript(turns))
+}
+ui.recorder(recordChat)
+if (imported) ui.write(`${orangeDim('接続')} ${telemetry([['MCP', `${imported} SERVERS IMPORTED`]])}  ${dim(`from Claude Code to ${USER_FILE.replace(home, '~')}; Rime reads only its own file from now on`)}\n\n`)
 showContext()
 void index().then(summarizeTurns)

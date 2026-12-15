@@ -4,7 +4,7 @@
 // output is the full output; id: its handle once saved (`open output <id>` pages through it).
 export type ToolCall = { name: string; input: string; output: string; id?: number }
 export type Image = { data: string; media: 'image/png' } // a pasted image, base64; sent with its message only
-// A question Claude asks mid-turn (the ask tool): 2–4 options, each with an optional description and preview;
+// A question the main model asks mid-turn (the ask tool): 2–4 options, each with an optional description and preview;
 // multiSelect: the user may check several. The answer: the chosen options' labels and/or the user's own words, and
 // an optional note; undefined = skipped.
 // from: who asks, when it isn't the model (an MCP server's form: its name in the 質問 box's title).
@@ -15,15 +15,15 @@ export type Answer = { picked: string[]; text?: string; note?: string; talk?: bo
 // what to do instead (why). Provider- and UI-independent, like Question.
 export type Decision = { ok: boolean; always?: boolean; why?: string }
 // tokens: what the turn added to the context (the message, every step's output and tool results), from
-// Claude's usage; missing for turns from before real counts, which are estimated.
+// The backend's usage; missing for turns from before real counts, which are estimated.
 // steps: what the turn's steps showed (kanji, row text, time, failed, a thinking step's full summary), kept so
 // a resumed session shows the same rows; never sent to the model.
-// pre: done by Rime before Claude starts (the history search), numbered 第零段.
-// said: a message the user sent while Claude worked, delivered to Claude at this point of the turn (text: as typed).
+// pre: done by Rime before the main model starts (the history search), numbered 第零段.
+// said: a message the user sent while the main model worked, delivered to the main model at this point of the turn (text: as typed).
 export type Step = { kanji: string; text: string; ms: number; failed?: boolean; thought?: string; pre?: boolean; said?: string }
-// The messages a turn got while it ran, as lines for Claude and search.
+// The messages a turn got while it ran, as lines for the main model and search.
 export const during = (steps: Step[] = []) => steps.flatMap(s => (s.said ? [`user (sent during the turn): ${s.said}`] : []))
-// What the turn cost, from Claude: input over all steps, of it cached (read from the cache) and written (cache
+// What the turn cost, from the backend: input over all steps, of it cached (read from the cache) and written (cache
 // writes), output (of it thinking), steps, the first step's input, and the SDK's cost estimate at API prices (USD).
 // written, thinking and cost are missing on turns from before 2026-12-13.
 // models (2026-12-14, for /stats): every model the turn used, by its job (main, explore, ops, rerank, summary); input
@@ -53,13 +53,13 @@ export type Related = { id: number; date: string; title: string; user: string; r
 export const KEEP_TURNS = 4
 export const SUMMARY_TURNS = 15 // turns before the last KEEP_TURNS sent as one-line summaries (~30 tokens each)
 // The last turn's tool calls: output keeps its first and last 5 lines, input its first 500 characters. The turns
-// before it list their tool calls on one line, with the handles. The rest stays one `open` away. Claude re-reads
+// before it list their tool calls on one line, with the handles. The rest stays one `open` away. The main model re-reads
 // what it needs anyway (DECISIONS.md, the weather session: 14.5k → 7.1k, then ~15k → ~6k real).
 export const OLD_LINES = 5
 const OLD_INPUT = 500
 
 // Characters per token: code-heavy messages run ~2, prose ~4 (measured on real turns, 2026-12-13). Set from
-// Claude's real count after every turn (main.ts), within 1.5–4.5.
+// The backend's real count after every turn (main.ts), within 1.5–4.5.
 let perToken = 2.5
 export const tokens = (s: string) => Math.ceil(s.length / perToken)
 export const calibrate = (chars: number, real: number) => void (perToken = Math.min(4.5, Math.max(1.5, chars / real)))
@@ -108,10 +108,10 @@ export function assemble(memory: string, state: string, turns: Turn[], keep = KE
   return { prompt: Object.values(parts).filter(Boolean).join('\n\n'), parts, kept: recent.length }
 }
 
-// Reminders when Claude lets its notes go stale (plan item E), counted from the turns' tool calls; empty when
+// Reminders when the main model lets its notes go stale (plan item E), counted from the turns' tool calls; empty when
 // none is due. Task state: no update_state in the last 5 turns, or the last turn did work (3+ steps) without
 // one. Project memory: still empty at the session's 3rd turn, then every 5th (not every message, which would
-// push Claude to write filler just to silence it).
+// push the main model to write filler just to silence it).
 export const STALE_TURNS = 5
 export function nudge(turns: Turn[], memory = '') {
   const updated = (t: Turn) => t.tools.some(c => c.name === 'update_state')

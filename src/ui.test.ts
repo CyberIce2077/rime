@@ -40,7 +40,7 @@ test('selection in EVA-02 red: the row\'s own colours are left out inside it and
 
 test('timer and formal numerals', () => {
   assert.deepEqual([0, 3420, 61009, 3600000].map(clock), ['00:00.00', '00:03.42', '01:01.00', '60:00.00'])
-  assert.deepEqual([1, 3, 10, 12, 20, 26, 100, 101, 999, 1000, 0].map(numeral), ['壱', '参', '拾', '拾弐', '弐拾', '弐拾陸', '百', '百壱', '玖百玖拾玖', '1000', '零']) // 0: Rime's own step before Claude's (第零段)
+  assert.deepEqual([1, 3, 10, 12, 20, 26, 100, 101, 999, 1000, 0].map(numeral), ['壱', '参', '拾', '拾弐', '弐拾', '弐拾陸', '百', '百壱', '玖百玖拾玖', '1000', '零']) // 0: Rime's own step before the main model's (第零段)
 })
 
 test('selection: reverse video on the selected cells, text joined like a terminal copies it', () => {
@@ -168,7 +168,7 @@ test('a multi-line request is split at newlines, tabs made spaces, and capped wi
   assert.deepEqual(plain(requestRows('bash', cmd, 80, 10)), ["BASH  cd /tmp && python3 - <<'EOF'", 'print(1)', '  print(2)', 'EOF', 'sleep 20'])
   assert.ok(requestRows('bash', cmd, 80, 10).every(r => !r.includes('\n') && !r.includes('\t')))
   const long = Array.from({ length: 30 }, (_, i) => `line ${i}`).join('\n')
-  assert.deepEqual(plain(requestRows('bash', long, 80, 6)), ['BASH  line 0', 'line 1', 'line 2', '[… 25 more lines …]', 'line 28', 'line 29'])
+  assert.deepEqual(plain(requestRows('bash', long, 80, 6)), ['BASH  line 0', 'line 1', 'line 2', 'line 3', 'line 4', '[FULL TEXT ABOVE ↑ · 30 LINES]']) // the rest is printed above the box
 })
 
 test('wrap turns tabs into two spaces and drops carriage returns', () => {

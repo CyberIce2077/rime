@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { configs, formQuestions, formResult, importClaude, needsToken, parseToken, setEnv } from './mcp.ts'
+import { addServer, configs, formQuestions, formResult, importClaude, needsToken, parseServerLine, parseToken, setEnv } from './mcp.ts'
 
 test('importClaude copies Claude Code servers once, private, and never again', () => {
   const dir = mkdtempSync(join(tmpdir(), 'rime-mcp-'))
@@ -77,4 +77,32 @@ test('MCP forms: each field a question in the 質問 box, answers typed back; sk
   assert.deepEqual(formResult(form, [{ picked: [], text: 'ops' }, { picked: [], text: '3.5' }, undefined, undefined]), { action: 'decline' }) // not an integer
   assert.deepEqual(formResult(form, [{ picked: [], text: 'Ops' }, undefined, { picked: [], text: 'maybe' }, undefined]), { action: 'decline' }) // not a yes or no
   assert.deepEqual(formResult(form, [{ picked: [], text: 'Ops' }, undefined, { picked: [], text: 'yes' }, undefined]), { action: 'accept', content: { team: 'ops', notify: true } }) // typed choice, any case
+})
+
+test('parseServerLine: a command, a URL, a claude mcp add line or JSON, with a name to suggest', () => {
+  const p = (t: string) => parseServerLine(t)
+  assert.deepEqual(p('npx -y @playwright/mcp@latest'), { name: 'playwright', config: { command: 'npx', args: ['-y', '@playwright/mcp@latest'] } })
+  assert.deepEqual(p('uvx mcp-server-fetch'), { name: 'fetch', config: { command: 'uvx', args: ['mcp-server-fetch'] } })
+  assert.equal(p('node /srv/notes-server.mjs')!.name, 'notes')
+  assert.equal(p('python3 -m weather_mcp')!.name, 'weather_mcp'.replace('_', '-'))
+  assert.deepEqual(p('https://mcp.linear.app/mcp'), { name: 'linear', config: { type: 'http', url: 'https://mcp.linear.app/mcp' } })
+  assert.deepEqual(p('https://example.com/sse'), { name: 'example', config: { type: 'sse', url: 'https://example.com/sse' } })
+  assert.deepEqual(p('claude mcp add --transport http sentry https://mcp.sentry.dev/mcp'), { name: 'sentry', config: { type: 'http', url: 'https://mcp.sentry.dev/mcp' } })
+  assert.deepEqual(p('claude mcp add notes -e KEY=a=b -- node "my server.js" --port 3'), { name: 'notes', config: { command: 'node', args: ['my server.js', '--port', '3'], env: { KEY: 'a=b' } } })
+  assert.deepEqual(p('claude mcp add -t http api https://x.dev/mcp -H "Authorization: Bearer t"'), { name: 'api', config: { type: 'http', url: 'https://x.dev/mcp', headers: { Authorization: 'Bearer t' } } })
+  assert.deepEqual(p('{"mcpServers": {"docs": {"command": "docs-mcp"}}}'), { name: 'docs', config: { command: 'docs-mcp' } })
+  assert.deepEqual(p('{"url": "https://mcp.example.org/mcp", "type": "http"}'), { name: 'example', config: { url: 'https://mcp.example.org/mcp', type: 'http' } })
+  assert.equal(p(''), undefined)
+  assert.equal(p('{not json'), undefined)
+  assert.equal(p('claude mcp add onlyname'), undefined)
+})
+
+test('addServer: for all projects or this folder, private, never over an existing name', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rime-mcp-'))
+  const user = join(dir, 'mcp.json')
+  addServer('notes', { command: 'notes' }, 'all', '/p', user)
+  addServer('docs', { type: 'http', url: 'https://x' }, 'project', '/p', user)
+  assert.deepEqual(JSON.parse(readFileSync(user, 'utf8')), { mcpServers: { notes: { command: 'notes' } }, projects: { '/p': { mcpServers: { docs: { type: 'http', url: 'https://x' } } } } })
+  assert.equal(statSync(user).mode & 0o777, 0o600)
+  assert.throws(() => addServer('notes', { command: 'x' }, 'all', '/p', user), /already there/)
 })

@@ -227,3 +227,16 @@ test('settings are kept for every project and updated in place', () => {
   store.setSetting('model', 'sonnet')
   assert.equal(store.getSetting('model'), 'sonnet')
 })
+
+test('chat: a session saved from its first command, listed by that line, replayed in order', () => {
+  const store = openStore(':memory:')
+  store.addChat('s1', '/p', 'main', [{ text: '\x1b[38;5;208m❯\x1b[39m /asd\n', md: false }, { text: '警告 Unknown command /asd.\n', md: false }])
+  store.addChat('s1', '/p', 'main', [{ text: '**hi**\n', md: true }])
+  assert.deepEqual(store.chat('s1'), [{ md: false, text: '\x1b[38;5;208m❯\x1b[39m /asd\n' }, { md: false, text: '警告 Unknown command /asd.\n' }, { md: true, text: '**hi**\n' }])
+  const [row] = store.sessions('/p')
+  assert.deepEqual([row.id, row.title, row.turns, row.episode], ['s1', '/asd', 0, 1]) // a command-only session shows, titled by its first line
+  assert.equal(store.load('/p')?.id, 's1') // and is the one resumed
+  const t: Turn = { user: 'hello', tools: [], reply: 'hi' }
+  store.saveTurn('s2', '/p', t)
+  assert.deepEqual(store.sessions('/p').map(r => [r.id, r.episode]), [['s2', 2], ['s1', 1]]) // a turn's session after it; episodes kept
+})

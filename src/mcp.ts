@@ -344,3 +344,87 @@ export const clipboard = () => {
     return ''
   }
 }
+
+// Adding a server from /mcp (2026-12-14): whatever a server's instructions give you, pasted as is. A command
+// (`npx -y @playwright/mcp@latest`: stdio), a URL (http; sse when it ends in /sse), Claude Code's
+// `claude mcp add [--transport http|sse] [-e K=V] [-H "K: V"] <name> [--] <command or url> [args]`, or JSON
+// (`{"mcpServers": {"name": {...}}}`, `{"name": {...}}` or one server's `{...}`). Returns the config and a name to
+// suggest; undefined when it's none of these.
+export function parseServerLine(text: string): { name: string; config: ServerConfig } | undefined {
+  const t = text.trim()
+  if (!t) return
+  if (t.startsWith('{')) {
+    let j: Record<string, unknown>
+    try {
+      j = JSON.parse(t)
+    } catch {
+      return
+    }
+    const isConfig = (x: unknown): x is ServerConfig => !!x && typeof x === 'object' && ('command' in x || 'url' in x)
+    if (isConfig(j)) return { name: nameOf(j), config: j }
+    const servers = (j.mcpServers ?? j) as Record<string, unknown>
+    const [name, config] = Object.entries(servers).find(([, c]) => isConfig(c)) ?? []
+    return name && isConfig(config) ? { name, config } : undefined
+  }
+  const words = shellWords(t)
+  if (words[0] === 'claude' && words[1] === 'mcp' && words[2] === 'add') {
+    const rest = words.slice(3)
+    let transport = ''
+    const env: Record<string, string> = {}
+    const headers: Record<string, string> = {}
+    const plain: string[] = []
+    for (let i = 0; i < rest.length; i++) {
+      const w = rest[i]
+      if (w === '--') (plain.push(...rest.slice(i + 1)), (i = rest.length))
+      else if (w === '--transport' || w === '-t') transport = rest[++i] ?? ''
+      else if (w === '--env' || w === '-e') ((kv: string) => (env[kv.split('=')[0]] = kv.slice(kv.indexOf('=') + 1)))(rest[++i] ?? '')
+      else if (w === '--header' || w === '-H') ((kv: string) => (headers[kv.split(':')[0].trim()] = kv.slice(kv.indexOf(':') + 1).trim()))(rest[++i] ?? '')
+      else if (w === '--scope' || w === '-s') i++
+      else plain.push(w)
+    }
+    const [name, target, ...args] = plain
+    if (!name || !target) return
+    const config: ServerConfig = /^https?:\/\//.test(target) ? { type: transport === 'sse' ? 'sse' : 'http', url: target } : { command: target, args }
+    if (Object.keys(env).length) config.env = env
+    if (Object.keys(headers).length) config.headers = headers
+    return { name, config }
+  }
+  if (/^https?:\/\/\S+$/.test(t)) {
+    const config: ServerConfig = { type: /\/sse\/?$/.test(t) ? 'sse' : 'http', url: t }
+    return { name: nameOf(config), config }
+  }
+  const [command, ...args] = words
+  const config: ServerConfig = { command, args }
+  return { name: nameOf(config), config }
+}
+
+// A name to suggest: the host's main word for a URL (mcp.linear.app → linear), the package for a command run by a
+// launcher (npx -y @playwright/mcp@latest → playwright), otherwise the command's own name.
+function nameOf(c: ServerConfig) {
+  if (c.url) {
+    const parts = new URL(c.url).hostname.split('.').filter(p => !/^(mcp|api|www)$/.test(p))
+    return clean(parts.length > 1 ? parts[parts.length - 2] : parts[0] ?? 'server')
+  }
+  const cmd = (c.command ?? '').split('/').pop() ?? ''
+  const launcher = /^(npx|bunx|pnpx|uvx|pipx|deno)$/.test(cmd)
+  const pkg = launcher ? c.args?.find(a => !a.startsWith('-') && a !== 'run' && a !== 'dlx') : undefined
+  // An interpreter running a script (node server.js, python3 -m x, bun run y.ts): the script's or module's name.
+  const script = /^(node|python3?|bun|ruby|tsx|ts-node)$/.test(cmd) ? c.args?.find(a => !a.startsWith('-') && a !== 'run') : undefined
+  return clean(pkg ?? (script ? script.split('/').pop()!.replace(/\.[a-z]+$/, '') : cmd || 'server'))
+}
+const clean = (s: string) =>
+  s.replace(/(?<=.)@[^@/]*$/, '').replace(/^@([^/]+)\/(mcp|server|mcp-server)$/i, '$1').replace(/^@[^/]+\//, '').replace(/^(mcp-server-|server-|mcp-)|(-mcp-server|-mcp|-server)$/gi, '').toLowerCase().replace(/[^a-z0-9-]+/g, '-') || 'server'
+
+// Splits a shell line into words: spaces separate, quotes group, no expansion.
+function shellWords(line: string) {
+  return [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3])
+}
+
+// Saves a server in ~/.rime/mcp.json: for all projects, or this folder's entry. Refuses a name already there.
+export function addServer(name: string, config: ServerConfig, scope: 'all' | 'project', cwd: string, user = USER_FILE) {
+  const j = readJson<McpFile>(user, {})
+  const at = scope === 'all' ? (j.mcpServers ??= {}) : (((j.projects ??= {})[cwd] ??= {}).mcpServers ??= {})
+  if (at[name]) throw new Error(`a server named ${name} is already there`)
+  at[name] = config
+  writePrivate(user, j)
+}

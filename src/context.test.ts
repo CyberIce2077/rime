@@ -102,7 +102,7 @@ test('tokens follow the measured characters per token', () => {
   calibrate(2500, 1000)
 })
 
-test('a message sent during a turn goes to Claude with that turn, in full and in brief', () => {
+test('a message sent during a turn goes to the main model with that turn, in full and in brief', () => {
   const t = { id: 3, user: 'fix the header', tools: [{ name: 'read', input: 'index.html', output: 'x', id: 9 }], reply: 'done', steps: [{ kanji: '追加', text: 'use blue', ms: 0, said: 'use blue' }] }
   const one = assemble('', '', [t]).parts.turns
   assert.ok(one.includes('user: fix the header\nuser (sent during the turn): use blue\n[read index.html]'))

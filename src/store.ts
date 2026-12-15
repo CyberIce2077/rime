@@ -4,6 +4,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { stripVTControlCharacters } from 'node:util'
 import { getLoadablePath } from 'sqlite-vec'
 import { cap, during, type ModelTokens, type Related, type Turn, type Usage } from './context.ts'
 
@@ -60,11 +61,16 @@ export function openStore(file: string) {
     CREATE INDEX IF NOT EXISTS pieces_turn ON pieces(turn_id);
     -- Rime's own settings, for every project (the model picked with /model).
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    -- Everything the conversation showed, as written (2026-12-15, the user: "everything in the rime chat should go in
+    -- the db"): commands and their output, approvals, answers, notices, replies. Resuming replays it; turns stay the
+    -- model's context. md: the text is the model's markdown (styled when shown).
+    CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, at TEXT NOT NULL, md INTEGER NOT NULL, text TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS chat_session ON chat(session_id, id);
   `)
   const getSetting = (key: string) => (db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined)?.value
   const setSetting = (key: string, value: string) => void db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value)
   // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11) and for real token counts (turns.tokens:
-  // what the turn added to the context, from Claude); ALTER for databases made before (fails harmlessly once done).
+  // what the turn added to the context, from the backend); ALTER for databases made before (fails harmlessly once done).
   for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT', 'turns ADD COLUMN usage TEXT', 'turns ADD COLUMN summary TEXT', 'turns ADD COLUMN meter TEXT']) {
     try {
       db.exec(`ALTER TABLE ${column}`)
@@ -93,20 +99,40 @@ export function openStore(file: string) {
   // Save one turn; the session row is created with its first turn, so empty sessions leave nothing behind.
   // branch: the git branch the session started on, shown by the resume picker. The turn and its tool calls
   // get their ids (handles) set, so the last turns can name them right away.
+  // A session exists from the first thing written in it (a command too), with the folder's next episode.
+  const ensureSession = (sessionId: string, project: string, branch: string | undefined, now: string) =>
+    void db.prepare(`INSERT OR IGNORE INTO sessions (id, project, started_at, branch, episode)
+                     VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(max(episode), 0) + 1 FROM sessions WHERE project = ?2))`).run(sessionId, project, now, branch ?? null)
+  // The conversation as shown, appended in order (consecutive pieces of the same kind already joined by the caller).
+  function addChat(sessionId: string, project: string, branch: string | undefined, pieces: { text: string; md: boolean }[]) {
+    if (!pieces.length) return
+    const now = new Date().toISOString()
+    db.exec('BEGIN')
+    try {
+      ensureSession(sessionId, project, branch, now)
+      const insert = db.prepare('INSERT INTO chat (session_id, at, md, text) VALUES (?, ?, ?, ?)')
+      for (const p of pieces) insert.run(sessionId, now, p.md ? 1 : 0, p.text)
+      db.exec('COMMIT')
+    } catch (e) {
+      db.exec('ROLLBACK')
+      throw e
+    }
+  }
+  const chat = (sessionId: string) => db.prepare('SELECT md, text FROM chat WHERE session_id = ? ORDER BY id').all(sessionId).map(r => ({ md: !!(r as { md: number }).md, text: (r as { text: string }).text }))
+
   function saveTurn(sessionId: string, project: string, turn: Turn, branch?: string) {
     const now = new Date().toISOString()
     db.exec('BEGIN')
     try {
       // the folder's next episode: one past its highest (a gap left by a deleted session stays a gap)
-      db.prepare(`INSERT OR IGNORE INTO sessions (id, project, started_at, branch, episode)
-                  VALUES (?1, ?2, ?3, ?4, (SELECT coalesce(max(episode), 0) + 1 FROM sessions WHERE project = ?2))`).run(sessionId, project, now, branch ?? null)
+      ensureSession(sessionId, project, branch, now)
       const n = (db.prepare('SELECT count(*) AS c FROM turns WHERE session_id = ?').get(sessionId) as { c: number }).c + 1
       const turnId = db
         .prepare('INSERT INTO turns (session_id, n, user, reply, created_at, tokens, steps, usage, meter) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(sessionId, n, turn.user, turn.reply, now, turn.tokens ?? null, turn.steps?.length ? JSON.stringify(turn.steps) : null, turn.usage ? JSON.stringify(turn.usage) : null, turn.meter ? JSON.stringify(turn.meter) : null).lastInsertRowid
       const call = db.prepare('INSERT INTO tool_calls (turn_id, name, input, output) VALUES (?, ?, ?, ?)')
       const ids = turn.tools.map(t => Number(call.run(turnId, t.name, t.input, t.output).lastInsertRowid))
-      // Thinking summaries are searchable too (recall can find what Claude was weighing).
+      // Thinking summaries are searchable too (recall can find what the main model was weighing).
       const text = [turn.user, turn.reply, ...turn.tools.flatMap(t => [t.input, t.output]), ...(turn.steps ?? []).flatMap(s => s.thought ?? s.said ?? [])].join('\n')
       db.prepare('INSERT INTO search (text, turn_id) VALUES (?, ?)').run(text, turnId)
       db.exec('COMMIT')
@@ -143,8 +169,9 @@ export function openStore(file: string) {
     const row = (
       id
         ? db.prepare('SELECT id FROM sessions WHERE id = ? AND project = ?').get(id, project)
-        : db.prepare(`SELECT s.id FROM sessions s JOIN turns t ON t.session_id = s.id
-                      WHERE s.project = ? ORDER BY t.id DESC LIMIT 1`).get(project)
+        : db.prepare(`SELECT s.id FROM sessions s WHERE s.project = ?
+                      AND (EXISTS (SELECT 1 FROM turns WHERE session_id = s.id) OR EXISTS (SELECT 1 FROM chat WHERE session_id = s.id))
+                      ORDER BY max(coalesce((SELECT max(created_at) FROM turns WHERE session_id = s.id), ''), coalesce((SELECT max(at) FROM chat WHERE session_id = s.id), '')) DESC LIMIT 1`).get(project)
     ) as { id: string } | undefined
     if (!row) return undefined
     const turns = db.prepare('SELECT id, user, reply, tokens, steps, usage, meter, summary FROM turns WHERE session_id = ? ORDER BY n').all(row.id) as {
@@ -174,16 +201,18 @@ export function openStore(file: string) {
   function sessions(project?: string) {
     return db
       .prepare(
-        `SELECT s.id, s.project, s.branch, coalesce(s.name, (SELECT user FROM turns WHERE session_id = s.id AND n = 1)) AS title,
-                max(t.created_at) AS updated, count(*) AS turns,
+        `SELECT s.id, s.project, s.branch,
+                coalesce(s.name, (SELECT user FROM turns WHERE session_id = s.id AND n = 1), (SELECT text FROM chat WHERE session_id = s.id ORDER BY id LIMIT 1)) AS title,
+                max(coalesce(max(t.created_at), ''), coalesce((SELECT max(at) FROM chat WHERE session_id = s.id), '')) AS updated, count(t.id) AS turns,
                 s.episode,
-                sum(length(CAST(t.user AS BLOB)) + length(CAST(t.reply AS BLOB)) +
-                    coalesce((SELECT sum(length(CAST(input AS BLOB)) + length(CAST(output AS BLOB))) FROM tool_calls WHERE turn_id = t.id), 0)) AS bytes
-         FROM sessions s JOIN turns t ON t.session_id = s.id
-         WHERE ? IS NULL OR s.project = ? GROUP BY s.id ORDER BY max(t.id) DESC`,
+                coalesce(sum(length(CAST(t.user AS BLOB)) + length(CAST(t.reply AS BLOB)) +
+                    coalesce((SELECT sum(length(CAST(input AS BLOB)) + length(CAST(output AS BLOB))) FROM tool_calls WHERE turn_id = t.id), 0)), 0) AS bytes
+         FROM sessions s LEFT JOIN turns t ON t.session_id = s.id
+         WHERE (? IS NULL OR s.project = ?) AND (t.id IS NOT NULL OR EXISTS (SELECT 1 FROM chat WHERE session_id = s.id))
+         GROUP BY s.id ORDER BY updated DESC, max(t.id) DESC, s.rowid DESC`,
       )
       .all(project ?? null, project ?? null)
-      .map(r => ({ ...r })) as SessionRow[]
+      .map(r => ({ ...r, title: stripVTControlCharacters(String((r as { title: string }).title ?? '')).split('\n').find(l => l.trim())?.replace(/^❯\s*/, '').trim() ?? '' })) as SessionRow[]
   }
 
   // One-line turn summaries (the small model, in the background): the session's turns without one, newest
@@ -308,5 +337,5 @@ export function openStore(file: string) {
       })
   }
 
-  return { saveTurn, open, unsummarized, setSummary, addModels, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, getSetting, setSetting, close: () => db.close() }
+  return { saveTurn, addChat, chat, open, unsummarized, setSummary, addModels, matching, load, sessions, rename, search, rank, related, unembedded, unembeddedCount, saveVectors, vectors, setState, getState, getSetting, setSetting, close: () => db.close() }
 }

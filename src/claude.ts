@@ -54,7 +54,7 @@ export type Usage = TurnUsage & { added: number }
 // 2026-12-14): recorded as role 'sdk'.
 const tokensOf = (role: string, mu: Record<string, { inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number }>): ModelTokens[] =>
   Object.entries(mu).map(([model, u]) => ({ role, model, input: u.inputTokens + u.cacheReadInputTokens + u.cacheCreationInputTokens, output: u.outputTokens, cached: u.cacheReadInputTokens, written: u.cacheCreationInputTokens }))
-// What Claude is doing right now, for the live step block: thinking (thought: its thinking summary so far),
+// What the main model is doing right now, for the live step block: thinking (thought: its thinking summary so far),
 // writing its reply, writing a tool call, or a tool running (detail: its input). since: when this started;
 // step counts model calls in the turn; out: output tokens so far (estimated for the step in progress).
 export type Activity = { phase: 'thinking' | 'writing' | 'calling' | 'running'; tool?: string; detail?: string; thought?: string; since: number; step: number; out: number }
@@ -73,8 +73,8 @@ export type Events = {
   state: (text: string) => void // update_state
   recall: (query: string) => Promise<string> // hybrid search over every session, as hit lines
   open: (handle: string) => string | undefined // a past turn or tool output in full, by handle
-  // Messages the user sent while Claude worked, taken right after a tool finishes: they go in with its result, so
-  // Claude reads them at its next step (DECISIONS.md, steering, 2026-12-13).
+  // Messages the user sent while the main model worked, taken right after a tool finishes: they go in with its result, so
+  // The main model reads them at its next step (DECISIONS.md, steering, 2026-12-13).
   take: () => { text: string; images: Image[] }[]
 }
 export type Result = { reply: string; tools: ToolCall[]; usage?: Usage; error?: string }
@@ -94,7 +94,7 @@ export function inside(cwd: string, path: string) {
 }
 
 // Lines matching a regular expression, as path:line: text, in a file or a folder (recursively; dot folders,
-// node_modules, binary and files over 1MB skipped). No approval: it only reads, like read. Lets Claude find the
+// node_modules, binary and files over 1MB skipped). No approval: it only reads, like read. Lets the main model find the
 // part of a big file before reading it, instead of reading all of it every turn (DECISIONS.md, 2026-12-13).
 const GREP_MAX = 100 // matches shown
 export function grep(cwd: string, pattern: string, path = '.') {
@@ -379,7 +379,6 @@ function startHelper(key: string, servers: OpsServer[], model: string, effort: E
         // Rules name a tool bare (save_issue) or in full (mcp__linear__save_issue, to limit it to one server).
         if (role.denied(bare) || role.denied(name)) return { behavior: 'deny', message: "Rime's skills don't allow this tool. Don't try another way; report it." }
         if (reads.has(bare) || role.allowed(bare) || role.allowed(name)) return { behavior: 'allow' }
-        // ponytail: the 提訴 box cuts a very long input in the middle (requestRows); show it in full when emails get long
         const server = name.startsWith('mcp__') ? name.slice(5, name.lastIndexOf('__')) : ''
         const d = await h.events.ask(bare, showInput(input), `${bare} · THIS PROJECT`, server ? `OPS · ${server}` : 'OPS')
         if (d.always) h.events.approve(bare)
@@ -470,7 +469,7 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
 
 // The explorer: a helper with read and grep only.
 const EXPLORE_HINT = 'To find or understand code, ask explore first instead of reading and grepping yourself: a faster model does the looking and only its answer enters your context. Read yourself only the lines you are about to edit.'
-const EXPLORE_MAX = 4000 // characters of the answer Claude sees
+const EXPLORE_MAX = 4000 // characters of the answer the main model sees
 function explore(question: string, cwd: string, model: string, effort: Effort, abort: AbortController, skills: Skill[]) {
   const role = forAgent(skills, 'explore')
   const server = createSdkMcpServer({
@@ -557,7 +556,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
       // Written to the CLI before the result, on the same pipe: queued there when the result lands, so the next
       // step has them (checked with a real turn, 2026-12-13). After a tool result there is always a next step.
       for (const m of events.take()) send(userMessage(m.text, m.images))
-      show({ phase: 'thinking', tool: undefined, detail: undefined, thought: '' }) // Claude reads the result next
+      show({ phase: 'thinking', tool: undefined, detail: undefined, thought: '' }) // The main model reads the result next
       return { content: [{ type: 'text' as const, text: seen }], isError }
     }
 
@@ -594,7 +593,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
       tool('bash', 'Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines.',
         { command: z.string() },
         wrap('bash', a => a.command, async a => {
-          // Said plainly: Claude read "denied" as "hands off this file" and stopped editing it (2026-12-12).
+          // Said plainly: the main model read "denied" as "hands off this file" and stopped editing it (2026-12-12).
           if (main.denied('bash', a.command)) throw new Error("Rime's skills don't allow this command. Don't try another way; tell the user.")
           if (!main.allowed('bash', a.command)) {
             const pattern = bashPattern(a.command)
@@ -760,7 +759,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
     error = abort.signal.aborted ? 'Interrupted.' : (e as Error).message
   }
   // Cut off: wait a moment for calls winding down, record the rest as interrupted, and count the tokens from what each
-  // step reported (Claude's final usage never came), the helpers' calls included.
+  // step reported (the backend's final usage never came), the helpers' calls included.
   if (pending.size) await Promise.race([Promise.allSettled([...pending]), new Promise(ok => setTimeout(ok, 3000))])
   returned = true
   for (const c of running.values()) tools.push({ ...c, output: `(interrupted while running${error ? `: ${error}` : ''})` })

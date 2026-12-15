@@ -23,6 +23,7 @@ export type SkillRow = { name: string; cols: string; rules: string; tokens: numb
 // A row of /mcp: its section (USER, PROJECT), name, columns, on/off, and its tools for the detail view.
 export type McpRow = { section: string; name: string; key: string; cols: string; on: boolean; tools: string[] }
 export type McpAct = (key: string, what: 'toggle' | 'enter') => Promise<McpRow[]>
+export const ADD = '+add' // the /mcp row that adds a server (key)
 export type Command = { name: string; desc: string; run: (args: string) => void | Promise<void> } // args: the text after the name
 type Key = { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean }
 // A key that types text. Not DEL (\x7f, what Backspace sends): it passes `>= ' '`, and Backspace at the start of the
@@ -331,7 +332,7 @@ export function lineMove(text: string, cursor: number, dir: -1 | 1) {
   return Math.min(end + 1 + col, next < 0 ? text.length : next)
 }
 
-// Steps while Claude works (design C+B 1, 2026-12-12): each thinking block and each tool run is a step,
+// Steps while the main model works (design C+B 1, 2026-12-12): each thinking block and each tool run is a step,
 // numbered in formal numerals (第壱段 = step 1). The live step is a block at the end of the conversation (a
 // blue spinner, the step in kanji + English, its thinking under it); a finished step becomes one dim row.
 const TOOL_KANJI: Record<string, string> = { read: '解析', grep: '探索', explore: '探査', ops: '作戦', skill: '技能', recall: '検索', history: '検索', open: '参照', write: '書込', edit: '書込', bash: '実行', update_state: '記録', update_memory: '記録', ask: '質問' }
@@ -380,10 +381,17 @@ export const headline = (thought: string) => thought.split('\n').map(l => l.repl
 // approve / deny row always stays on screen. Split at newlines first: a raw newline inside a row moves the
 // terminal's cursor where the renderer doesn't expect it, and rows drew over each other (the user's screenshot,
 // 2026-12-12).
+// Too long for the box (2026-12-14, picked: the full text in the chat): its first rows, then where the rest is (ask()
+// prints the whole request in the conversation above the box). Was: the middle cut, so a long email was approved unseen.
 export function requestRows(name: string, detail: string, w: number, max: number) {
   const rows = `${orange(name.toUpperCase())}  ${detail}`.split('\n').flatMap(l => wrap(l, w))
   if (rows.length <= max) return rows
-  return [...rows.slice(0, max - 3), styleText('dim', `[… ${rows.length - max + 1} more lines …]`), ...rows.slice(-2)]
+  return [...rows.slice(0, max - 1), styleText('dim', `[FULL TEXT ABOVE ↑ · ${rows.length} LINES]`)]
+}
+// The bypass line above the input (DESIGN.md "Danger modes": hazard stripes only when something is risky).
+export function hazardRow(text: string, w: number) {
+  const label = `${orange('╱╱╱╱')} ${alert(' 全承認 ')} ${styleText('bold', red('BYPASS PERMISSIONS'))} ${styleText('dim', `// ${text}`)} `
+  return label + orange('╱'.repeat(Math.max(0, w - cells(label))))
 }
 
 // How many blank rows to add so rows end with at least n of them.
@@ -451,7 +459,7 @@ export function jumpLabel(unseen: number) {
   return unseen ? `${onBlue(' 受信 ')} ${blue(`${unseen} NEW LINE${unseen === 1 ? '' : 'S'}`)} ${back}` : `${orange('最下部')} ${back}`
 }
 
-// Claude's markdown, styled (design M4, 2026-12-12): **bold** bold, `code` on a dark grey chip, headings as a
+// The main model's markdown, styled (design M4, 2026-12-12): **bold** bold, `code` on a dark grey chip, headings as a
 // panel title (dim orange ▍ + bold caps), code blocks behind a dim orange gutter in light grey; the ``` fences
 // themselves are hidden. Line by line, because replies stream: line() styles a finished line (null = hide it)
 // and keeps track of code blocks; peek() styles the line still streaming without changing that.
@@ -505,14 +513,16 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const choose = async (qs: Question[]): Promise<(Answer | undefined)[]> => qs.map(() => undefined) // nobody to answer: skipped
     const pickSkills = async (_: SkillRow[], __: string): Promise<boolean[] | undefined> => undefined // nobody to pick: the list is printed
     const pickMcp = async (_: McpRow[], __: McpAct): Promise<boolean | undefined> => undefined // nobody to pick: the list is printed
-    return { write: (text: string) => void out.write(text), status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
+    const pickMode = async (_: string, __: { label: string; detail: string }[], ___: number): Promise<number | undefined> => undefined // piped: /permissions <mode>
+    const setDanger = (_: string) => {}
+    return { write: (text: string) => void out.write(text), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickMode, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
   }
 
   let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
   const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
   let pending = '' // streamed output without its newline yet
-  let pendingMd = false // the pending line is Claude's markdown (styled when shown and when finished)
-  let md = markdown() // markdown state (code blocks) for Claude's reply; reset by Rime's own lines
+  let pendingMd = false // the pending line is the main model's markdown (styled when shown and when finished)
+  let md = markdown() // markdown state (code blocks) for the main model's reply; reset by Rime's own lines
   let input = ''
   let cursor = 0
   let selected = 0
@@ -523,7 +533,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let busy = false
   let busySince = 0 // when the reply started: the timer in the hint line
   let ticker: NodeJS.Timeout | undefined
-  const activity = settler() // what Claude is doing, while responding, and the live step's number
+  const activity = settler() // what the main model is doing, while responding, and the live step's number
   let exitArmed = false // Ctrl-C on an empty input: a second press within 2 s exits
   let exitTimer: NodeJS.Timeout | undefined
   let status = '' // what runs in the background (the search model), after the hint; coloured by the caller
@@ -545,8 +555,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // would allow: always = that, shown in the 決議 line), 否決 deny; typing selects deny and writes why.
   // from: who asks, in the title (picked T-A, 2026-12-14): MAIN, or OPS · <server> for a helper's server tool.
   let asking: { name: string; detail: string; always?: string; from: string; at: number; why: string; done: (d: Decision) => void } | undefined
+  let danger = '' // bypass on: the hazard line above the input says where (THIS PROJECT / EVERYWHERE)
+  // /permissions (2026-12-14, picked: the mode only): a radio list; current: the mode in force.
+  let moding: { title: string; rows: { label: string; detail: string }[]; at: number; current: number; done: (i?: number) => void } | undefined
   const choices = (a: NonNullable<typeof asking>): ('approve' | 'always' | 'deny')[] => ['approve', ...(a.always ? (['always'] as const) : []), 'deny']
-  // Questions from Claude (質問, design A picked 2026-12-13; notes, several questions, multi-select and the framed preview
+  // Questions from the main model (質問, design A picked 2026-12-13; notes, several questions, multi-select and the framed preview
   // added the same day, like Claude Code's): per question the highlighted row, your own words, the checked options and
   // a note; answers: null until answered, undefined when skipped.
   type Asked = { at: number; typed: string; checked: Set<number>; note: string }
@@ -575,7 +588,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
+  let closed = false
   function render() {
+    if (closed) return
     if (!input) editing = false // emptied by hand: what's typed next is a new message, not an edit
     const w = width()
     const h = out.rows || 24
@@ -616,6 +631,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const right = [notice || clipHint, corner].filter(Boolean).join('   ')
     // Always there (blank until something shows), so the input box never moves when a notice appears.
     live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
+    if (danger) live.push(hazardRow(danger, w))
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
     const hint = asking ? 'awaiting decision' : questioning ? 'awaiting your answer' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · esc to interrupt`
@@ -673,24 +689,25 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (!list.length) live.push(styleText('dim', '  no skills match'))
       live.push(orangeDim('═'.repeat(w)))
     }
-    if (mcping) {
+    if (mcping && !questioning) {
       // In the input box's place like /skills: sections by source (Claude Code's grouping), one row per server; Enter on
       // a connected one shows its tools (READ runs freely, ASK goes to the user's approval).
       const m = mcping
       const v = m.viewing !== undefined ? m.rows[m.viewing] : undefined
-      const keys = v ? '(↑↓ · ESC BACK)' : '(↑↓ · SPACE ON/OFF · ENTER VIEW / SIGN IN / TOKEN · ESC)'
-      const title = `${orangeDim('═══')} ${orange('接続')} ${styleText('bold', v ? `${v.key.toUpperCase()} ${v.tools.length} TOOLS` : `MCP SERVERS ${m.rows.length}`)} ${styleText('dim', keys)} `
+      const keys = v ? '(↑↓ · ESC BACK)' : '(↑↓ · SPACE ON/OFF · ENTER VIEW / SIGN IN / TOKEN / ADD · ESC)'
+      const title = `${orangeDim('═══')} ${orange('接続')} ${styleText('bold', v ? `${v.key.toUpperCase()} ${v.tools.length} TOOLS` : `MCP SERVERS ${m.rows.filter(r => r.key !== ADD).length}`)} ${styleText('dim', keys)} `
       live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))))
       const body: string[] = []
       let selectedLine = 0
       if (v) v.tools.forEach((t, i) => (i === m.at && (selectedLine = body.length), body.push(clip(i === m.at ? orange(`❯ ${t}`) : `  ${t.startsWith('READ') ? green('READ') : orange('ASK ')}${styleText('dim', t.slice(4))}`, w))))
       else
         m.rows.forEach((r, i) => {
-          if (r.section !== m.rows[i - 1]?.section) {
+          if (r.section && r.section !== m.rows[i - 1]?.section) {
             const [head, ...rest] = r.section.split('  ')
             body.push(`${i ? '\n' : ''}${styleText('bold', orange(head))}  ${styleText('dim', rest.join('  '))}`)
           }
           if (i === m.at) selectedLine = body.length
+          if (r.key === ADD) return void body.push(clip(`${i === m.at ? orange('❯') : ' '} ${orange('+')} ${i === m.at ? orange(r.name) : r.name}  ${styleText('dim', r.cols)}`, w))
           const text = `${r.name}  ${r.cols}`
           body.push(clip(`${i === m.at ? orange('❯') : ' '} ${r.on ? green('✓') : styleText('dim', '○')} ${i === m.at ? orange(text) : r.on ? text : styleText('dim', text)}`, w))
         })
@@ -698,6 +715,17 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       const room = Math.max(3, h - 9) // the list scrolls with the selection
       const from = Math.min(Math.max(0, selectedLine - room + 2), Math.max(0, lines.length - room))
       live.push(...lines.slice(from, from + room), orangeDim('═'.repeat(w)))
+    }
+    if (moding) {
+      const md = moding
+      const title = `${orangeDim('═══')} ${md.title} ${styleText('dim', '(↑↓ · ENTER · ESC)')} `
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))))
+      const lw = Math.max(...md.rows.map(r => cells(r.label)))
+      md.rows.forEach((r, i) => {
+        const text = `${i === md.current ? '◉' : '○'} ${r.label}${' '.repeat(lw - cells(r.label))}  `
+        live.push(clip(`${i === md.at ? orange(`❯ ${text}`) : `  ${text}`}${styleText('dim', r.detail)}`, w))
+      })
+      live.push(orangeDim('═'.repeat(w)))
     }
     if (questioning) {
       // In the input box's place like the 提訴 request (docs/DESIGN.md, "Question"): with several questions a row of their
@@ -748,7 +776,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (st.note || qz.noting) live.push(wrap(`${orange('NOTE:')} ${st.note}${qz.noting ? styleText('dim', '▏ (ENTER KEEP · ESC CLEAR)') : ''}`, w)[0])
       live.push(orangeDim('═'.repeat(w)))
     }
-    const inputRows = asking || picking || skilling || mcping || questioning ? [] : boxRows(input, w, orange('❯'))
+    const inputRows = asking || picking || skilling || mcping || moding || questioning ? [] : boxRows(input, w, orange('❯'))
     // The top rule: on the left where you are in the history, like Claude Code's "History 100/100"; on the
     // right, while scrolled up, the way back down (click the rule).
     // While editing pulled-back messages, a label in the history's place: they're sent only when queued again.
@@ -756,7 +784,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const left = editing && busy && input ? `${orangeDim('─── ')}${editLabel} ` : histAt < history.length ? `${orangeDim('─── ')}${historyLabel(histAt + 1, history.length)} ` : ''
     const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
     const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
-    if (!asking && !picking && !skilling && !mcping && !questioning) live.push(top, ...inputRows, rule)
+    if (!asking && !picking && !skilling && !mcping && !moding && !questioning) live.push(top, ...inputRows, rule)
     live.push(wrap(` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`, w)[0]) // one row, cut at the edge
 
     const space = Math.max(0, h - live.length)
@@ -780,12 +808,16 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
     }
     const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || questioning ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
+    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || moding || questioning ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
   }
 
-  // claude: the text is Claude's reply (markdown, styled line by line); anything else is Rime's own and ends a
+  // claude: the text is the main model's reply (markdown, styled line by line); anything else is Rime's own and ends a
   // code block.
+  // Everything written to the conversation also goes to the recorder (main.ts saves it in rime.db), so a resumed
+  // session shows exactly what was there (2026-12-15).
+  let record: ((text: string, claude: boolean) => void) | undefined
   function write(text: string, claude = false) {
+    record?.(text, claude)
     const parts = (pending + text).split('\n')
     pending = parts.pop()!
     for (const [i, p] of parts.entries()) {
@@ -814,7 +846,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const full = expand(line, pastes)
     if (!queued && full !== history.at(-1)) history.push(full)
     histAt = history.length
-    // A command runs at once and isn't Claude working (no 審議中 timer, no CONNECTING block: /model's picker needs
+    // A command runs at once and isn't the main model working (no 審議中 timer, no CONNECTING block: /model's picker needs
     // the idle screen); echoed like a message when idle.
     if (line.startsWith('/')) return void (busy || write(echo(line)), onSubmit(line, []))
     if (busy) return void (queue.push(line), render())
@@ -839,7 +871,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     for (const m of line.matchAll(/\[(?:Pasted text|Image) #(\d+)/g)) pastes.delete(+m[1]), images.delete(+m[1])
     return sent
   }
-  // The waiting messages, for Claude's next step: as typed (for the transcript), in full, with their images.
+  // The waiting messages, for the main model's next step: as typed (for the transcript), in full, with their images.
   const take = () => queue.splice(0).map(line => ({ line, full: expand(line, pastes), images: consume(line) }))
   // ↑: the last waiting message back into the input (above what's being typed), to edit or clear.
   const unqueue = () => queue.length && (set([queue.pop()!, input].filter(Boolean).join('\n')), (editing = true))
@@ -854,7 +886,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // exactly as it was before Rime started, and the farewell is printed there.
   // Rime draws and copies the selection itself (the terminal's own needs ⌘R in Terminal, ⌥ in iTerm2).
   out.write('\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h')
-  process.on('exit', () => out.write(`\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
+  // closed: after this nothing draws (a late render, e.g. the chat saved on exit, drew Rime over the terminal again)
+  process.on('exit', () => (closed = true) && out.write(`\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
 
   function notify(text: string) {
     notice = text
@@ -929,6 +962,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     if (picking) return pickDone(false)
     if (skilling) return skillsDone()
     if (mcping) return mcpDone()
+    if (moding) return modeDone(undefined)
     if (input) return set(''), (histAt = history.length), render() // first clears the input, even while responding
     if (busy) return stop()
     if (exitArmed) return close()
@@ -1042,6 +1076,13 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       cursor = cut[0]
       return render()
     }
+    if (moding) {
+      const md = moding
+      if (key.name === 'up' || key.name === 'down') md.at = (md.at + (key.name === 'up' ? md.rows.length - 1 : 1)) % md.rows.length
+      else if (key.name === 'return') return modeDone(md.at)
+      else if (key.name === 'escape') return modeDone(undefined)
+      return render()
+    }
     if (questioning) {
       const qz = questioning
       const q = qz.qs[qz.i]
@@ -1086,8 +1127,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       else if (m.viewing === undefined && (str === ' ' || key.name === 'return') && m.rows[m.at]) {
         const r = m.rows[m.at]
         const what = str === ' ' ? 'toggle' : 'enter'
+        if (r.key === ADD && what === 'toggle') return render()
         if (what === 'enter' && /CONNECTED /.test(r.cols) && !/PASTE TOKEN/.test(r.cols)) return (m.viewing = m.at), (m.at = 0), render()
-        m.working = what === 'toggle' ? `${r.on ? 'turning off' : 'connecting'} ${r.key}…` : /PASTE TOKEN/.test(r.cols) ? `saving ${r.key}'s token from the clipboard…` : /NEEDS AUTH/.test(r.cols) ? `signing in to ${r.key}: finish in the browser (3 min)…` : `connecting ${r.key}…`
+        m.working = r.key === ADD ? 'adding a server: answer the questions…' : what === 'toggle' ? `${r.on ? 'turning off' : 'connecting'} ${r.key}…` : /PASTE TOKEN/.test(r.cols) ? `saving ${r.key}'s token from the clipboard…` : /NEEDS AUTH/.test(r.cols) ? `signing in to ${r.key}: finish in the browser (3 min)…` : `connecting ${r.key}…`
         void m.act(r.key, what).then(rows => {
           if (mcping !== m) return
           m.rows = rows
@@ -1213,7 +1255,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const qz = questioning!
     questioning = undefined
     const answers = qz.answers.map(a => (a === null ? undefined : a))
+    const talked = answers.some(a => a?.talk) // 協議 ends the form: the questions left open weren't skipped, so no line
     for (const [j, a] of answers.entries()) {
+      if (!a && talked) continue
       // R-A: every outcome a badge: green 回答 answered, blue 協議 talk first, dim 省略 skipped.
       const head = clip((qz.qs[j].header || (qz.qs.length > 1 ? `Q${j + 1}` : 'ANSWER')).toUpperCase(), 12)
       const value = !a ? 'SKIPPED' : a.talk ? `LET'S TALK FIRST${a.text ? ` · ${clip(a.text, 60)}` : ''}` : [a.picked.map(p => p.toUpperCase()).join(' + '), a.text && clip(a.text, 60)].filter(Boolean).join(' · ')
@@ -1235,6 +1279,30 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     picking = undefined
     render()
     p.done(ok ? { at: p.rows.map(r => r.at), levels: p.rows.map(r => r.options.map(o => o.level)) } : undefined)
+  }
+  function modeDone(i?: number) {
+    const md = moding!
+    moding = undefined
+    render()
+    md.done(i)
+  }
+  // A radio list (/permissions): resolves with the picked row, or undefined when kept (Esc).
+  const pickMode = (title: string, rows: { label: string; detail: string }[], current: number) =>
+    new Promise<number | undefined>(done => {
+      moding = { title, rows, at: current, current, done }
+      scroll = 0
+      render()
+    })
+  const setDanger = (text: string) => ((danger = text), render())
+  // Closes /mcp and puts text in the input, ready to send or edit (協議 in Rime's own questions: talk to the main model).
+  const prefill = (text: string) => {
+    if (mcping) {
+      const m = mcping
+      mcping = undefined
+      m.done(true) // closed, not piped
+    }
+    set(text)
+    render()
   }
   function mcpDone() {
     const m = mcping!
@@ -1272,6 +1340,10 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // always: what 常時 would allow, as the 決議 line shows it (none: no 常時 choice, e.g. a chained shell command).
   const ask = (name: string, detail: string, always?: string, from = 'MAIN') =>
     new Promise<Decision>(done => {
+      // Too long for the box: the whole request in the conversation first, so nothing is approved unseen.
+      const w = width()
+      if (`${name.toUpperCase()}  ${detail}`.split('\n').flatMap(l => wrap(l, w)).length > Math.max(4, (out.rows || 24) - 10))
+        write(`${orange('●')} ${orange('提訴')} ${styleText('bold', name.toUpperCase())} ${styleText('dim', `· ${from.toUpperCase()}`)}\n${detail.split('\n').map(l => `  ${l}`).join('\n')}\n\n`)
       asking = { name, detail, always, from: from.toUpperCase(), at: 0, why: '', done }
       scroll = 0
       render()
@@ -1289,5 +1361,5 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
   // Shown by the next redraw (the timer redraws 10 times a second while responding). n: the live step's number.
   const setActivity = (a: Activity, n: number) => activity.set(a, n)
-  return { write, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, choose, activity: setActivity, take }
+  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickMode, danger: setDanger, choose, activity: setActivity, take }
 }
