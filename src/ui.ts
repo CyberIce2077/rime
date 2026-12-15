@@ -388,10 +388,11 @@ export function requestRows(name: string, detail: string, w: number, max: number
   if (rows.length <= max) return rows
   return [...rows.slice(0, max - 1), styleText('dim', `[FULL TEXT ABOVE ↑ · ${rows.length} LINES]`)]
 }
-// The bypass line above the input (DESIGN.md "Danger modes": hazard stripes only when something is risky).
-export function hazardRow(text: string, w: number) {
-  const label = `${orange('╱╱╱╱')} ${alert(' 全承認 ')} ${styleText('bold', red('BYPASS PERMISSIONS'))} ${styleText('dim', `// ${text}`)} `
-  return label + orange('╱'.repeat(Math.max(0, w - cells(label))))
+// Bypass on: the sign at the right of the 待機 / 審議中 line, under the input (design B-B, DESIGN.md "Bypass on the
+// 待機 line"). The stripes' colour says how far it reaches: this session dim, this project orange, everywhere red.
+export function bypassSign(scope: string) {
+  const stripes = (scope === 'EVERYWHERE' ? red : scope === 'THIS PROJECT' ? orange : orangeDim)('╱╱╱╱')
+  return `${stripes} ${alert(' 全承認 ')} ${styleText('bold', red('BYPASS'))} ${styleText('dim', `· ${scope}`)}`
 }
 
 // How many blank rows to add so rows end with at least n of them.
@@ -555,7 +556,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // would allow: always = that, shown in the 決議 line), 否決 deny; typing selects deny and writes why.
   // from: who asks, in the title (picked T-A, 2026-12-14): MAIN, or OPS · <server> for a helper's server tool.
   let asking: { name: string; detail: string; always?: string; from: string; at: number; why: string; done: (d: Decision) => void } | undefined
-  let danger = '' // bypass on: the hazard line above the input says where (THIS PROJECT / EVERYWHERE)
+  let danger = '' // bypass on: how far (THIS SESSION / THIS PROJECT / EVERYWHERE), signed on the status line
   // /permissions (2026-12-14, picked: the mode only): a radio list; current: the mode in force.
   let moding: { title: string; rows: { label: string; detail: string }[]; at: number; current: number; done: (i?: number) => void } | undefined
   const choices = (a: NonNullable<typeof asking>): ('approve' | 'always' | 'deny')[] => ['approve', ...(a.always ? (['always'] as const) : []), 'deny']
@@ -631,7 +632,6 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const right = [notice || clipHint, corner].filter(Boolean).join('   ')
     // Always there (blank until something shows), so the input box never moves when a notice appears.
     live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
-    if (danger) live.push(hazardRow(danger, w))
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
     const hint = asking ? 'awaiting decision' : questioning ? 'awaiting your answer' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · esc to interrupt`
@@ -785,7 +785,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
     const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
     if (!asking && !picking && !skilling && !mcping && !moding && !questioning) live.push(top, ...inputRows, rule)
-    live.push(wrap(` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`, w)[0]) // one row, cut at the edge
+    // One row, cut at the edge. The bypass sign is placed by column (CHA), not padded, and ends 2 columns short of the
+    // rule: padded to the full width, Terminal.app showed an empty row under the status line (2026-12-15).
+    const sign = danger ? bypassSign(danger) : ''
+    const statusRow = wrap(` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`, sign ? w - cells(sign) - 4 : w)[0]
+    live.push(sign ? `${statusRow}\x1b[K\x1b[${w - 2 - cells(sign) + 1}G${sign}` : statusRow) // K: clear what the jump skips
 
     const space = Math.max(0, h - live.length)
     scroll = Math.min(scroll, Math.max(0, body.length - space))

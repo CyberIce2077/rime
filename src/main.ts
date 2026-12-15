@@ -292,30 +292,33 @@ async function listMcp() {
 // block, questions (質問) still ask), with a hazard line above the input and PERMISSIONS:BYPASS in the header.
 const BYPASS_HERE = `permissions.bypass.${project}`
 const BYPASS_ALL = 'permissions.bypass.all'
-const bypassMode = () => (store.getSetting(BYPASS_ALL) === 'on' ? 'EVERYWHERE' : store.getSetting(BYPASS_HERE) === 'on' ? 'THIS PROJECT' : '')
-const showBypass = () => ui.danger(bypassMode() ? `${bypassMode()}, SAVED · /permissions to change` : '')
+let bypassSession = false // 全承認 BYPASS · THIS SESSION: not saved, ends when Rime exits
+const bypassMode = () => (store.getSetting(BYPASS_ALL) === 'on' ? 'EVERYWHERE' : store.getSetting(BYPASS_HERE) === 'on' ? 'THIS PROJECT' : bypassSession ? 'THIS SESSION' : '')
+const showBypass = () => ui.danger(bypassMode())
 // The 提訴 request, or in bypass an approval without asking that still leaves its 決議 line.
 const ask = (name: string, detail: string, always?: string, from?: string) =>
   bypassMode()
     ? (ui.write(`${orangeDim('決議')} ${alert(' 全承認 ')} auto-approved  ${dim(clip(`${name.toUpperCase()} ${detail.split('\n')[0]}`, 70))}${from ? dim(` · ${from}`) : ''}\n`), Promise.resolve({ ok: true }))
     : ui.ask(name, detail, always, from)
-const MODES = ['normal', 'project', 'all'] as const
+const MODES = ['normal', 'session', 'project', 'all'] as const
+const MODE_NAMES = ['NORMAL', 'BYPASS · THIS SESSION', 'BYPASS · THIS PROJECT', 'BYPASS · EVERYWHERE']
 async function permissions(arg: string) {
   if (abort) return ui.write(`${alert(' 警告 ')} ${red('/permissions opens once the main model has finished.')}\n\n`)
-  const now = store.getSetting(BYPASS_ALL) === 'on' ? 2 : store.getSetting(BYPASS_HERE) === 'on' ? 1 : 0
+  const now = store.getSetting(BYPASS_ALL) === 'on' ? 3 : store.getSetting(BYPASS_HERE) === 'on' ? 2 : bypassSession ? 1 : 0
   const typed = MODES.indexOf(arg.trim().toLowerCase() as (typeof MODES)[number])
   if (arg.trim() && typed < 0) return ui.write(`${alert(' 警告 ')} ${red(`Unknown mode ${arg.trim()}.`)} Modes: ${MODES.join(', ')}.\n\n`)
   const i = typed >= 0 ? typed : await ui.pickMode(`${orange('権限')} ${styleText('bold', 'PERMISSIONS')} ${dim('·')} ${styleText('bold', 'THIS PROJECT')}`, [
     { label: '標準 NORMAL', detail: 'reads run freely, the rest asks (提訴)' },
+    { label: '全承認 BYPASS · THIS SESSION', detail: 'every request approved without asking, until Rime exits, not saved' },
     { label: '全承認 BYPASS · THIS PROJECT', detail: 'every request approved without asking, in this folder, saved' },
     { label: '全承認 BYPASS · EVERYWHERE', detail: 'every request approved without asking, every project and session, saved' },
   ], now)
-  if (i === undefined) return ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', ['NORMAL', 'BYPASS · THIS PROJECT', 'BYPASS · EVERYWHERE'][now]]])}  ${dim('kept')}\n\n`)
-  store.setSetting(BYPASS_ALL, i === 2 ? 'on' : 'off')
-  store.setSetting(BYPASS_HERE, i === 1 ? 'on' : 'off')
+  if (i === undefined) return ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', MODE_NAMES[now]]])}  ${dim('kept')}\n\n`)
+  store.setSetting(BYPASS_ALL, i === 3 ? 'on' : 'off')
+  store.setSetting(BYPASS_HERE, i === 2 ? 'on' : 'off')
+  bypassSession = i === 1
   showBypass()
-  ui.header(header())
-  ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', ['NORMAL', 'BYPASS · THIS PROJECT', 'BYPASS · EVERYWHERE'][i]]])}  ${dim(i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
+  ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', MODE_NAMES[i]]])}  ${dim(i === 1 ? 'until Rime exits: requests run without asking' : i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
 }
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [
@@ -535,7 +538,7 @@ const stripes = orange('╱'.repeat(8))
 const header = () =>
   [
     ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length || chatSaved ? id.slice(0, 8) : 'NEW'], ...(bypassMode() ? [['PERMISSIONS', 'BYPASS'] as [string, string]] : [])])}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length || chatSaved ? id.slice(0, 8) : 'NEW']])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
   ].join('\n') + '\n\n'
 ui.header(header())
