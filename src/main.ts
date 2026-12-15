@@ -11,14 +11,14 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { styleText } from 'node:util'
 import { claudeTurn, EFFORTS, fromConn, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
-import { assemble, calibrate, cap, historyTokens, turnTokens, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
+import { assemble, calibrate, cap, historyTokens, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL } from './embed.ts'
 import { jobsNote, onJobEnd } from './jobs.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
 import { addServer, clipboard, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
 import { GATE, hitLine, openStore } from './store.ts'
-import { ADD, alert, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
+import { ADD, alert, kn, redrawStats, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
@@ -103,18 +103,7 @@ let chatSaved = !!resumed && store.chat(id).length > 0 // the conversation is in
 
 let memory = store.getState(project, null) // shared by every session of this project
 let state = store.getState(project, id) // this session's task state
-const kn = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
 const k = (s: string) => kn(tokens(s))
-// Under each reply, live and when resumed (2026-12-14, picked by the user: cost and the sizes breakdown were for
-// testing): MAIN and HELPERS (tokens of the main model and of the helper models, adding up to the turn), CACHED (the
-// share of those tokens read from the cache), TIME last. STEPS was dropped from the line (asked); it and the rest
-// (per model and job, written, the sizes meter) stay saved in rime.db for /stats. TIME only on turns saved since then.
-const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`)
-const stats = (t: Turn) => {
-  if (!t.usage) return ''
-  const n = turnTokens(t.usage)
-  return `${telemetry([['MAIN', kn(n.main)], ['HELPERS', kn(n.helpers)], ...(n.cached !== undefined ? [['CACHED', `${Math.round(n.cached * 100)}%`] as [string, string]] : []), ...(t.usage.ms ? [['TIME', secs(t.usage.ms)] as [string, string]] : [])])}\n\n`
-}
 // Which model does each job (ROLES in claude.ts) and at what effort, picked with /model and kept for every
 // later session: settings model.<role> and effort.<role>.<model> (each model keeps its own effort, asked for
 // 2026-12-13). Search stays the local embedder (shown, not selectable).
@@ -566,9 +555,14 @@ const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t
 setAsker(ui.choose) // MCP servers' questions (elicitation) go to the 質問 box
 // A background job ended: a line for the user, and the main model is told (a new turn when idle, like Claude Code;
 // with the next tool while it works).
+// Stopped by the user (X in the jobs panel): a 決定 line, and the main model hears it in the next message (# Background
+// jobs) instead of being woken for it; stopped by the main model: its own tool row says so.
 onJobEnd(j => {
-  ui.write(`${orangeDim('監視')} ${telemetry([[`JOB ${j.id}`, `ENDED ${j.how}`]])}  ${dim(clip(j.command.split('\n')[0], 60))}\n\n`)
-  ui.send(`(From Rime, not the user) Background job ${j.id} ended ${j.how}: ${clip(j.command.split('\n')[0], 120)}. Read its output with the job tool and carry on or report.`)
+  const what = clip(j.what ?? j.command.split('\n')[0], 60)
+  if (j.by === 'model') return
+  if (j.by === 'user') return ui.write(`${orangeDim('決定')} ${telemetry([[`JOB ${j.id}`, 'STOPPED']])}  ${dim(what)}\n\n`)
+  ui.write(`${orangeDim('監視')} ${telemetry([[`JOB ${j.id}`, `ENDED ${j.how}`]])}  ${dim(what)}\n\n`)
+  ui.send(`(From Rime, not the user) Background job ${j.id} ended ${j.how}: ${clip(j.what ?? j.command.split('\n')[0], 120)}. Read its output with the job tool and carry on or report.`)
 })
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
@@ -622,7 +616,8 @@ const recordChat = (text: string, md: boolean) => {
   flushTimer ??= setTimeout(flushChat, 500)
 }
 process.on('exit', flushChat)
-if (chatSaved) for (const p of store.chat(id)) ui.write(p.text, p.md)
+const withLine = turns.filter(t => t.usage)
+if (chatSaved) for (const p of store.chat(id)) ui.write(p.md ? p.text : redrawStats(p.text, withLine), p.md)
 else {
   ui.recorder(recordChat)
   ui.write(transcript(turns))

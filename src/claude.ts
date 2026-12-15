@@ -610,7 +610,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           return changes.length > 1 ? `edited (${changes.length} changes)` : 'edited'
         })),
       tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. For what runs longer or keeps running (a deploy, a build, a watcher, a dev server, a file conversion), set background: it runs on across turns, you get a job number, read its output or stop it with the job tool, and Rime tells you when it ends.`,
-        { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional() },
+        { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional(), description: z.string().optional().describe('with background: a few words the user sees in the jobs panel, e.g. "Deploy to icebox"') },
         wrap('bash', a => a.command, async a => {
           // Said plainly: the main model read "denied" as "hands off this file" and stopped editing it (2026-12-12).
           if (main.denied('bash', a.command)) throw new Error("Rime's skills don't allow this command. Don't try another way; tell the user.")
@@ -621,7 +621,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
             if (!d.ok)
               throw new Error(d.why ? `the user declined to run this command and said: "${d.why}". Do what they said instead.` : "the user declined to run this command. Only this command was refused, not the files it touches or the task; if you don't know why, ask the user.")
           }
-          return a.background ? startJob(a.command, cwd) : run(a.command, cwd, abort.signal, (a.timeout ?? BASH_TIMEOUT / 1000) * 1000)
+          return a.background ? startJob(a.command, cwd, a.description) : run(a.command, cwd, abort.signal, (a.timeout ?? BASH_TIMEOUT / 1000) * 1000)
         }, s => cap(s, 50, 50))),
       tool('job', 'A background job started with bash: what it printed since you last looked, and whether it is still running; stop: true ends it and everything it started. Output is cut to its first and last 50 lines.',
         { id: z.number().int(), stop: z.boolean().optional() },

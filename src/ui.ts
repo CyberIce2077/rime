@@ -1,6 +1,7 @@
 // Full-screen terminal UI like Claude Code's: the alternate screen (so exiting restores the terminal
 // exactly as it was), the conversation on top, the input pinned to the bottom, the mouse wheel scrolling
 // the conversation, mouse selection that copies on release, and "/" opening a command menu above the input.
+import { listJobs, stopJob, type JobView } from './jobs.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,7 +10,7 @@ import { createInterface, emitKeypressEvents } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { promisify, stripVTControlCharacters, styleText } from 'node:util'
 import type { Activity } from './claude.ts'
-import type { Answer, Decision, Image, Question } from './context.ts'
+import { turnTokens, type Answer, type Decision, type Image, type Question, type Turn } from './context.ts'
 
 // A row of the /model picker: a role (MAIN, EXPLORE…) and the models it can use (label, already styled detail, the
 // effort's index or undefined when the role has no effort); at: the one in use. A row with one option is fixed
@@ -340,8 +341,37 @@ export const kanjiFor = (tool: string) => TOOL_KANJI[tool] ?? '実行'
 const step = (n: number) => `第${numeral(n)}段`
 const SPIN = ['◢', '◣', '◤', '◥']
 // /skills' state line: what the skills that are on add to the calls, and where the user's live.
-const kTokens = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
-export const skillFooter = (k: { rows: SkillRow[]; paths: string }) => `~${kTokens(k.rows.reduce((n, r) => n + (r.on ? r.tokens : 0), 0))} TOKENS A CALL · ${k.paths}`
+// Token counts: 950, 12.1k, 4.1M (2026-12-15: a 4M turn read MAIN:4108.8k).
+export const kn = (n: number) => (n < 1000 ? `${n}` : n < 999_950 ? `${(n / 1000).toFixed(1)}k` : `${(n / 1_000_000).toFixed(1)}M`)
+
+// Under each reply, live and when resumed (2026-12-14, picked by the user: cost and the sizes breakdown were for
+// testing): MAIN and HELPERS (tokens of the main model and of the helper models, adding up to the turn), CACHED (the
+// share of those tokens read from the cache), TIME last. STEPS was dropped from the line (asked); it and the rest
+// (per model and job, written, the sizes meter) stay saved in rime.db for /stats. TIME only on turns saved since then.
+const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`)
+// The turn as it ran: its one-line summary (a helper call after the reply) isn't on the line, so a resumed line reads as
+// it did live; it stays saved for /stats.
+export const lineTokens = (u: NonNullable<Turn['usage']>) => turnTokens({ ...u, ...(u.models && { models: u.models.filter(m => m.role !== 'summary') }) })
+export const stats = (t: Turn) => {
+  if (!t.usage) return ''
+  const n = lineTokens(t.usage)
+  return `${telemetry([['MAIN', kn(n.main)], ['HELPERS', kn(n.helpers)], ...(n.cached !== undefined ? [['CACHED', `${Math.round(n.cached * 100)}%`] as [string, string]] : []), ...(t.usage.ms ? [['TIME', secs(t.usage.ms)] as [string, string]] : [])])}\n\n`
+}
+// Resumed: the line under each reply is drawn again from the turn's saved numbers (2026-12-15, the user: MAIN:4108.8k
+// should read MAIN:4.1M), so a format change reaches old turns too. A saved line is replaced only by the next turn whose
+// MAIN is the one on it (in the old k-only format or today's), so it never lands on the wrong turn; otherwise it stays.
+const oldK = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`)
+export function redrawStats(text: string, left: Turn[]) {
+  return text
+    .split('\n')
+    .map(l => {
+      const main = stripVTControlCharacters(l).match(/^MAIN:(\S+)  HELPERS:/)?.[1]
+      const i = main ? left.findIndex(t => t.usage && [oldK(lineTokens(t.usage).main), kn(lineTokens(t.usage).main)].includes(main)) : -1
+      return i < 0 ? l : stats(left.splice(0, i + 1).at(-1)!).trimEnd()
+    })
+    .join('\n')
+}
+export const skillFooter = (k: { rows: SkillRow[]; paths: string }) => `~${kn(k.rows.reduce((n, r) => n + (r.on ? r.tokens : 0), 0))} TOKENS A CALL · ${k.paths}`
 // /mcp's state line: how many servers are connected and how many wait for a sign-in.
 export const mcpFooter = (rows: McpRow[]) => {
   const n = (re: RegExp) => rows.filter(r => re.test(r.cols)).length
@@ -395,6 +425,20 @@ export function bypassSign(scope: string) {
   return `${stripes} ${alert(' 全承認 ')} ${styleText('bold', red('BYPASS'))} ${styleText('dim', `· ${scope}`)}`
 }
 
+// Background jobs (2026-12-15, picked S-B L-B D-B from docs/jobs-drafts.ts): the state as a fill, like every state.
+const onDim = fill(245) // stopped: idle, no colour
+const JOB_BADGES = { run: [onBlue, '実行中', 'RUNNING'], ok: [onGreen, '完了', 'ENDED'], fail: [onError, '失敗', 'FAILED'], stop: [onDim, '停止', 'STOPPED'] } as const
+export const jobBadge = (state: JobView['state'], long = false) => {
+  const [f, kanji, word] = JOB_BADGES[state]
+  return long ? f(` ${kanji} ${word} `) : f(` ${kanji} `) + ' '.repeat(8 - cells(` ${kanji} `)) // the list's column lines up
+}
+export const runtime = (ms: number) => {
+  const s = Math.floor(ms / 1000)
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`
+}
+// S-B: at the right of the status line, before the bypass sign, while a job runs.
+export const jobsSign = (running: number) => `${orange('監視')} ${telemetry([['JOBS', `${running} RUNNING`]])} ${styleText('dim', '↓')}`
+
 // How many blank rows to add so rows end with at least n of them.
 export function missingBlanks(rows: string[], n = 2) {
   let have = 0
@@ -415,10 +459,9 @@ export function stepRow(n: number, kanji: string, text: string, ms: number, w: n
 export function workBlock(a: Activity | undefined, n: number, w: number, now = Date.now()) {
   const dim = (s: string) => styleText('dim', s)
   const spin = blue(SPIN[Math.floor(now / 100) % 4])
-  const k = (x: number) => (x < 1000 ? `${x}` : `${(x / 1000).toFixed(1)}k`)
   if (!a) return [`${spin} ${orange('接続中')} ${styleText('bold', 'CONNECTING')}`]
   if (a.phase === 'writing') return []
-  const meta = dim(`${clock(now - a.since)} · ${k(a.out)} tokens`)
+  const meta = dim(`${clock(now - a.since)} · ${kn(a.out)} tokens`)
   const [kanji, label] = a.phase === 'thinking' ? ['思考', 'THINKING'] : [kanjiFor(a.tool ?? ''), (a.tool ?? 'tool').toUpperCase()]
   const head = `${spin} ${orange(step(n))} ${orange(kanji + '中')} ${styleText('bold', label)}`
   const detail = a.phase === 'running' && a.detail ? ' ' + clip(a.detail, w - cells(head) - cells(meta) - 3) : ''
@@ -573,6 +616,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let skilling: { rows: SkillRow[]; at: number; search: string; paths: string; done: (on: boolean[]) => void } | undefined
   // /mcp (2026-12-14, Claude Code's grouping in /skills' style): ↑↓, Space on/off, Enter tools or sign in, Esc.
   // viewing: the server whose tools are shown; working: what Rime is doing for it (signing in, connecting).
+  // The jobs panel (↓ on an empty input): the list, or one job (viewing: its id).
+  let jobbing: { at: number; viewing?: number } | undefined
+  let jobsTimer: NodeJS.Timeout | undefined
   let mcping: { rows: McpRow[]; at: number; viewing?: number; working?: string; act: McpAct; done: (ok: boolean) => void } | undefined
   const skillList = (k: NonNullable<typeof skilling>) => k.rows.flatMap((r, i) => (r.name.toLowerCase().includes(k.search.toLowerCase()) ? [i] : [])) // names, like Claude Code's
   let histAt = history.length // the history entry shown in the input; history.length = the message being written
@@ -729,6 +775,32 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       })
       live.push(orangeDim('═'.repeat(w)))
     }
+    if (jobbing && !asking && !questioning) {
+      // In the input box's place like /skills (L-B), Enter on a row: the job (D-B).
+      const all = listJobs()
+      const jb = jobbing
+      jb.at = Math.min(jb.at, Math.max(0, all.length - 1))
+      const v = jb.viewing !== undefined ? all.find(j => j.id === jb.viewing) : undefined
+      const head = (t: string) => t + orangeDim('═'.repeat(Math.max(0, w - cells(t))))
+      if (v) {
+        live.push(head(`${orangeDim('═══')} ${orange('監視')} ${styleText('bold', `JOB ${v.id}`)} ${styleText('dim', '·')} ${styleText('bold', 'MAIN')} ${styleText('dim', `(← BACK${v.state === 'run' ? ' · X STOP' : ''} · ENTER/ESC CLOSE)`)} `))
+        live.push(wrap(`${jobBadge(v.state, true)}  ${styleText('bold', v.title)}`, w)[0], wrap(telemetry([['RUNTIME', runtime(v.ms)], ['LINES', v.lines], ['EXIT', v.exit]]), w)[0], `${orange('$')} ${clip(v.command.split('\n')[0], w - 2)}`, '')
+        const tail = v.tail(Math.max(3, h - 14))
+        live.push(...(tail.length ? tail.map(l => `${orangeDim('│')} ${styleText('dim', clip(l, w - 2))}`) : [styleText('dim', '  no output yet')]), orangeDim('═'.repeat(w)))
+      } else {
+        live.push(head(`${orangeDim('═══')} ${orange('監視')} ${styleText('bold', `JOBS ${all.length}`)} ${styleText('dim', '(↑↓ · ENTER VIEW · X STOP · ESC)')} `))
+        const tw = Math.min(40, Math.max(...all.map(j => cells(j.title))))
+        const room = Math.max(3, h - 10) // the list scrolls with the selection
+        const from = Math.min(Math.max(0, jb.at - room + 1), Math.max(0, all.length - room))
+        for (const [n, j] of all.slice(from, from + room).entries()) {
+          const on = from + n === jb.at
+          const name = clip(j.title, tw)
+          const text = name + ' '.repeat(tw - cells(name))
+          live.push(wrap(`${on ? orange('❯') : ' '} ${jobBadge(j.state)} ${on ? orange(text) : text}  ${telemetry([['JOB', j.id], ['TIME', runtime(j.ms).padEnd(7)], ['EXIT', j.exit]])}`, w)[0])
+        }
+        live.push(orangeDim('═'.repeat(w)))
+      }
+    }
     if (questioning) {
       // In the input box's place like the 提訴 request (docs/DESIGN.md, "Question"): with several questions a row of their
       // headers (✓ answered, – skipped), the options (checkboxes when several may be picked), your own answer, the
@@ -780,7 +852,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (st.note || qz.noting) live.push(wrap(`${orange('NOTE:')} ${st.note}${qz.noting ? styleText('dim', '▏ (ENTER KEEP · ESC CLEAR)') : ''}`, w)[0])
       live.push(orangeDim('═'.repeat(w)))
     }
-    const inputRows = asking || picking || skilling || mcping || moding || questioning ? [] : boxRows(input, w, orange('❯'))
+    const inputRows = asking || picking || skilling || mcping || moding || questioning || jobbing ? [] : boxRows(input, w, orange('❯'))
     // The top rule: on the left where you are in the history, like Claude Code's "History 100/100"; on the
     // right, while scrolled up, the way back down (click the rule).
     // While editing pulled-back messages, a label in the history's place: they're sent only when queued again.
@@ -788,10 +860,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const left = editing && busy && input ? `${orangeDim('─── ')}${editLabel} ` : histAt < history.length ? `${orangeDim('─── ')}${historyLabel(histAt + 1, history.length)} ` : ''
     const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
     const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
-    if (!asking && !picking && !skilling && !mcping && !moding && !questioning) live.push(top, ...inputRows, rule)
+    if (!asking && !picking && !skilling && !mcping && !moding && !questioning && !jobbing) live.push(top, ...inputRows, rule)
     // One row, cut at the edge. The bypass sign is placed by column (CHA), not padded, and ends 2 columns short of the
     // rule: padded to the full width, Terminal.app showed an empty row under the status line (2026-12-15).
-    const sign = danger ? bypassSign(danger) : ''
+    const running = listJobs().filter(j => j.state === 'run').length
+    const sign = [running ? jobsSign(running) : '', danger ? bypassSign(danger) : ''].filter(Boolean).join('   ')
     const statusRow = wrap(` ${state}${status ? `${styleText('dim', ' · ')}${status}` : ''}`, sign ? w - cells(sign) - 4 : w)[0]
     live.push(sign ? `${statusRow}\x1b[K\x1b[${w - 2 - cells(sign) + 1}G${sign}` : statusRow) // K: clear what the jump skips
 
@@ -816,7 +889,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
     }
     const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || moding || questioning ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
+    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || moding || questioning || jobbing ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
   }
 
   // claude: the text is the main model's reply (markdown, styled line by line); anything else is Rime's own and ends a
@@ -883,7 +956,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const take = () => queue.splice(0).map(line => ({ line, full: expand(line, pastes), images: consume(line) }))
   // A message from Rime itself (a background job ended, 2026-12-15): sent like one of the user's, now when idle, or with
   // the next tool while the main model works (or after a screen like /model closes, at the next turn).
-  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning ? (queue.push(line), render()) : submit(line, true))
+  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning || jobbing ? (queue.push(line), render()) : submit(line, true))
   // ↑: the last waiting message back into the input (above what's being typed), to edit or clear.
   const unqueue = () => queue.length && (set([queue.pop()!, input].filter(Boolean).join('\n')), (editing = true))
   // Esc / Ctrl+C while responding: stop, and every waiting message goes back into the input instead of being sent.
@@ -974,6 +1047,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     if (skilling) return skillsDone()
     if (mcping) return mcpDone()
     if (moding) return modeDone(undefined)
+    if (jobbing) return jobsDone()
     if (input) return set(''), (histAt = history.length), render() // first clears the input, even while responding
     if (busy) return stop()
     if (exitArmed) return close()
@@ -1192,6 +1266,19 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       else if (printable(str, key)) (asking.at = deny), (asking.why += str) // typing says why (and what to do instead)
       return render()
     }
+    if (jobbing && !questioning) {
+      const jb = jobbing
+      const all = listJobs()
+      const v = jb.viewing !== undefined ? all.find(j => j.id === jb.viewing) : undefined
+      if (!v && (key.name === 'up' || key.name === 'down') && all.length) jb.at = (jb.at + (key.name === 'up' ? all.length - 1 : 1)) % all.length
+      else if (!v && key.name === 'return' && all[jb.at]) jb.viewing = all[jb.at].id
+      else if (v && key.name === 'left') jb.viewing = undefined
+      else if (str === 'x' || str === 'X') {
+        const j = v ?? all[jb.at]
+        if (j?.state === 'run') stopJob(j.id)
+      } else if (key.name === 'escape' || key.name === 'return') return jobsDone()
+      return render()
+    }
     if (busy && key.name === 'escape') return stop()
     // A new line, like Claude Code: Shift+Enter (terminals that report it, or set up to send Esc + Enter),
     // Option+Enter (Option as Meta), or a backslash typed right before Enter.
@@ -1209,6 +1296,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       const moved = lineMove(input, cursor, dir)
       if (moved !== undefined) cursor = moved
       else if (dir < 0 && queue.length) unqueue() // ↑ on the top line: edit the last waiting message
+      else if (dir > 0 && !input && histAt === history.length && listJobs().length) openJobs() // ↓ to manage, like Claude Code
       else if (!(editing && busy && input)) browse(dir) // editing pulled-back messages: ↑ stays out of the history
     }
     else if (menu.length && key.name === 'tab') set(menu[selected].name)
@@ -1322,6 +1410,17 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       m.done(true) // closed, not piped
     }
     set(text)
+    render()
+  }
+  // ↓ on an empty input with jobs: the panel, redrawn each second for the running times.
+  function openJobs() {
+    jobbing = { at: 0 }
+    scroll = 0
+    jobsTimer = setInterval(render, 1000)
+  }
+  function jobsDone() {
+    jobbing = undefined
+    clearInterval(jobsTimer)
     render()
   }
   function mcpDone() {

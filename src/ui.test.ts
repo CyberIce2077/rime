@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { stripVTControlCharacters } from 'node:util'
 import assert from 'node:assert/strict'
-import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
+import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, jobBadge, kn, redrawStats, runtime, stats, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
 import type { Activity } from './claude.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
@@ -206,4 +206,28 @@ test('printable: text keys type, Backspace (DEL) and control keys don\'t', () =>
   assert.equal(printable('\x01', { ctrl: true }), false)
   assert.equal(printable('b', { meta: true }), false)
   assert.equal(printable(undefined, { name: 'up' }), false)
+})
+
+test('jobs panel: running times and badges that line up in the list', () => {
+  assert.deepEqual([runtime(19_400), runtime(252_000), runtime(2_280_000), runtime(3_780_000)], ['19s', '4m 12s', '38m 00s', '1h 03m'])
+  for (const s of ['run', 'ok', 'fail', 'stop'] as const) assert.equal(cells(jobBadge(s)), 8)
+  assert.equal(stripVTControlCharacters(jobBadge('run', true)), ' 実行中 RUNNING ')
+})
+
+test('token counts read as k, then M', () => {
+  assert.deepEqual([kn(950), kn(12_100), kn(999_949), kn(999_950), kn(4_108_800)], ['950', '12.1k', '999.9k', '1.0M', '4.1M'])
+})
+
+test('a resumed session draws the line under each reply again from its numbers, matched to its turn', () => {
+  const plain = stripVTControlCharacters
+  const usage = (main: number, helper: number, summary: number) => ({ input: main, cached: 0, output: 0, steps: 1, start: 0, ms: 573_000, models: [{ role: 'main', model: 'm', input: main, output: 0, cached: main * 0.95, written: 0 }, { role: 'explore', model: 'h', input: helper, output: 0, cached: 0, written: 0 }, { role: 'summary', model: 'h', input: summary, output: 0, cached: 0, written: 0 }] })
+  const big = { user: 'a', tools: [], reply: '', usage: usage(4_108_800, 138_300, 11_000) }
+  const small = { user: 'b', tools: [], reply: '', usage: usage(9_500, 0, 900) }
+  assert.equal(plain(stats(big)), 'MAIN:4.1M  HELPERS:138.3k  CACHED:92%  TIME:9m 33s\n\n') // the summary (after the reply) isn't on the line
+  const saved = 'done\n\nMAIN:4108.8k  HELPERS:138.3k  CACHED:95%  TIME:9m 33s\n\nnext\n\nMAIN:7.0k  HELPERS:0\n\nMAIN:9.5k  HELPERS:0  CACHED:95%  TIME:9m 33s'
+  const out = plain(redrawStats(saved, [big, small])).split('\n')
+  assert.equal(out[2], 'MAIN:4.1M  HELPERS:138.3k  CACHED:92%  TIME:9m 33s')
+  assert.equal(out[0], 'done')
+  assert.equal(out[6], 'MAIN:7.0k  HELPERS:0') // no turn with that MAIN: left as saved
+  assert.equal(out[8], 'MAIN:9.5k  HELPERS:0  CACHED:95%  TIME:9m 33s')
 })

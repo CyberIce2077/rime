@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { jobsNote, onJobEnd, readJob, run, startJob } from './jobs.ts'
+import { jobsNote, listJobs, onJobEnd, readJob, run, startJob, stopJob } from './jobs.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'rime-jobs-'))
 const alive = (pid: number) => { try { return process.kill(pid, 0) } catch { return false } }
@@ -50,4 +50,20 @@ test('a background job: new output on each read, said when it ends, stopped on r
   assert.equal(alive(Number(readFileSync(join(dir, 'j.pid'), 'utf8'))), false)
   assert.equal(ends.length, 2)
   assert.throws(() => readJob(9), /no job 9/)
+})
+
+test('the jobs panel view: title, state, exit, the last lines; stopped by the user is said as such', async () => {
+  const ends: string[] = []
+  onJobEnd(j => ends.push(`${j.id} ${j.by ?? ''} ${j.how}`))
+  const n = listJobs().length
+  startJob('printf "a\\nb\\nc\\n"; exit 2', dir, 'Count to three')
+  startJob('sleep 30', dir)
+  await sleep(300)
+  const [failed, running] = listJobs().slice(n)
+  assert.deepEqual([failed.title, failed.state, failed.exit, failed.lines, failed.tail(2)], ['Count to three', 'fail', '2', 3, ['b', 'c']])
+  assert.deepEqual([running.title, running.state, running.exit, running.tail(5)], ['sleep 30', 'run', '—', []])
+  stopJob(running.id)
+  await sleep(300)
+  assert.equal(listJobs().at(-1)!.state, 'stop')
+  assert.equal(ends.at(-1), `${running.id} user (stopped by the user)`)
 })

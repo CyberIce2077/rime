@@ -44,27 +44,31 @@ export const run = (command: string, cwd: string, signal: AbortSignal, ms = BASH
     c.on('close', (code, sig) => finish(why ? `\n[${why}]` : ending(code, sig)))
   })
 
-type Job = { id: number; command: string; started: number; out: string; read: number; child: ChildProcess; ended?: { at: number; how: string }; told?: boolean }
+// what: the model's few words for the user (the panel's title); lines: every line it printed (out keeps only the last
+// JOB_KEEP); by: who stopped it (the user in the jobs panel, the model with the job tool).
+type Job = { id: number; command: string; what?: string; started: number; out: string; lines: number; read: number; child: ChildProcess; ended?: { at: number; how: string; code?: number | null }; told?: boolean; by?: 'user' | 'model' }
+export type JobEnd = { id: number; command: string; what?: string; how: string; by?: 'user' | 'model' }
 const jobs = new Map<number, Job>()
-let ended = (_: { id: number; command: string; how: string }) => {}
+let ended = (_: JobEnd) => {}
 // Called when a job ends (main.ts tells the user and the main model).
-export const onJobEnd = (f: (j: { id: number; command: string; how: string }) => void) => void (ended = f)
+export const onJobEnd = (f: (j: JobEnd) => void) => void (ended = f)
 
 const age = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`)
 const status = (j: Job) => (j.ended ? `ended ${j.ended.how}` : `running ${age(Date.now() - j.started)}`)
 
-export function startJob(command: string, cwd: string) {
+export function startJob(command: string, cwd: string, what?: string) {
   const c = start(command, cwd)
-  const j: Job = { id: jobs.size + 1, command, started: Date.now(), out: '', read: 0, child: c }
+  const j: Job = { id: jobs.size + 1, command, ...(what?.trim() && { what: what.trim() }), started: Date.now(), out: '', lines: 0, read: 0, child: c }
   jobs.set(j.id, j)
   const add = (d: Buffer) => {
     j.out += d
+    j.lines += d.toString().split('\n').length - 1
     if (j.out.length > JOB_KEEP) (j.read = Math.max(0, j.read - (j.out.length - JOB_KEEP))), (j.out = j.out.slice(-JOB_KEEP))
   }
   c.stdout!.on('data', add)
-  const end = (how: string) => void (j.ended || ((j.ended = { at: Date.now(), how }), ended({ id: j.id, command: j.command, how })))
+  const end = (how: string, code?: number | null) => void (j.ended || ((j.ended = { at: Date.now(), how, code }), ended({ id: j.id, command: j.command, what: j.what, how, ...(j.by && { by: j.by }) })))
   c.on('error', e => end(`(could not start: ${e.message})`))
-  c.on('exit', (code, sig) => end(code === 0 ? '(exit 0)' : code !== null ? `(exit ${code})` : `(signal ${sig})`))
+  c.on('exit', (code, sig) => end(j.by ? `(stopped by the ${j.by === 'user' ? 'user' : 'main model'})` : code === 0 ? '(exit 0)' : code !== null ? `(exit ${code})` : `(signal ${sig})`, code))
   return `started job ${j.id} in the background. Read its output or stop it with the job tool; Rime tells you when it ends.`
 }
 
@@ -72,17 +76,39 @@ export function startJob(command: string, cwd: string) {
 export function readJob(id: number, stop = false) {
   const j = jobs.get(id)
   if (!j) throw new Error(`no job ${id}${jobs.size ? `; jobs: ${[...jobs.keys()].join(', ')}` : ''}`)
-  if (stop && !j.ended) killGroup(j.child)
+  if (stop) stopJob(id, 'model')
   const fresh = stripVTControlCharacters(j.out.slice(j.read)).trimEnd()
   j.read = j.out.length
   return `job ${j.id} · ${stop && !j.ended ? 'stopping' : status(j)} · ${j.command}\n${fresh || '(no new output)'}`
 }
 
+// Ends a running job and everything it started (the jobs panel's X, the job tool's stop).
+export function stopJob(id: number, by: 'user' | 'model' = 'user') {
+  const j = jobs.get(id)
+  if (!j || j.ended) return
+  j.by ??= by
+  killGroup(j.child)
+}
+
+// The jobs panel's view (it doesn't move the model's place in the output): state, time, exit, the last lines.
+export type JobView = { id: number; title: string; command: string; state: 'run' | 'ok' | 'fail' | 'stop'; ms: number; exit: string; lines: number; tail: (n: number) => string[] }
+export const listJobs = (): JobView[] =>
+  [...jobs.values()].map(j => ({
+    id: j.id,
+    title: j.what ?? j.command.split('\n')[0],
+    command: j.command,
+    state: !j.ended ? 'run' : j.by ? 'stop' : j.ended.code === 0 ? 'ok' : 'fail',
+    ms: (j.ended?.at ?? Date.now()) - j.started,
+    exit: j.ended?.code != null ? String(j.ended.code) : '—',
+    lines: j.lines,
+    tail: n => { const text = stripVTControlCharacters(j.out).trimEnd(); return text ? text.split('\n').slice(-n) : [] },
+  }))
+
 // For the next message: jobs still running and jobs that ended since the last one (each said once).
 export function jobsNote() {
   const list = [...jobs.values()].filter(j => !j.ended || !j.told)
   list.forEach(j => j.ended && (j.told = true))
-  return list.length ? `# Background jobs (read or stop them with the job tool)\n${list.map(j => `job ${j.id} · ${status(j)} · ${j.command.split('\n')[0].slice(0, 120)}`).join('\n')}` : ''
+  return list.length ? `# Background jobs (read or stop them with the job tool)\n${list.map(j => `job ${j.id} · ${status(j)} · ${j.what ? `${j.what}: ` : ''}${j.command.split('\n')[0].slice(0, 120)}`).join('\n')}` : ''
 }
 
 // Rime is exiting: its jobs end with it (like Claude Code's background shells).
