@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assemble, calibrate, cap, RAW, turnTokens, historyTokens, message, nudge, relatedTokens, tokens } from './context.ts'
+import { assemble, calibrate, cap, RAW, repeats, turnTokens, historyTokens, message, nudge, relatedTokens, tokens } from './context.ts'
 
 test('cap keeps short output and elides the middle of long output', () => {
   assert.equal(cap('a\nb'), 'a\nb')
@@ -123,4 +123,12 @@ test('turnTokens: main (with the SDK call) and helpers apart, cached share of al
   assert.deepEqual([t.main, t.helpers, Math.round(t.cached! * 100)], [11_033, 34_120, 52])
   const old = turnTokens({ input: 10_696, cached: 4975, output: 664, steps: 2, start: 0, helper: { input: 77_403, output: 1425, cost: 0 } })
   assert.deepEqual([old.main, old.helpers, old.cached], [11_360, 78_828, undefined]) // the helpers' cache share wasn't saved
+})
+
+test('the loop check counts the same tool, input and result; a new result is progress', () => {
+  const run = (output: string) => ({ name: 'bash', input: 'npm test', output })
+  const tools = [run('1 failing'), run('1 failing'), { name: 'read', input: 'a.ts', output: '1 failing' }, run('0 failing')]
+  assert.equal(repeats(tools, run('1 failing')), 2)
+  assert.equal(repeats([...tools, run('1 failing')], run('1 failing')), 3)
+  assert.equal(repeats(tools, run('0 failing')), 1)
 })

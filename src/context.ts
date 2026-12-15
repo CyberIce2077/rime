@@ -3,6 +3,9 @@
 
 // output is the full output; id: its handle once saved (`open output <id>` pages through it).
 export type ToolCall = { name: string; input: string; output: string; id?: number }
+// The loop check (2026-12-15): how many times this turn already ran the same tool with the same input and got the same
+// result. Three in a turn is a loop, not work (a different result, e.g. a test passing after an edit, is progress).
+export const repeats = (tools: ToolCall[], c: ToolCall) => tools.filter(t => t.name === c.name && t.input === c.input && t.output === c.output).length
 export type Image = { data: string; media: 'image/png' } // a pasted image, base64; sent with its message only
 // A question the main model asks mid-turn (the ask tool): 2–4 options, each with an optional description and preview;
 // multiSelect: the user may check several. The answer: the chosen options' labels and/or the user's own words, and

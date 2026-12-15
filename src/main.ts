@@ -320,6 +320,22 @@ async function permissions(arg: string) {
   showBypass()
   ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', MODE_NAMES[i]]])}  ${dim(i === 1 ? 'until Rime exits: requests run without asking' : i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
 }
+// /settings (2026-12-15, the user: "a new screen; auto continue on by default; loop check always on, and in settings"):
+// switches saved in settings for every project and session, both on unless turned off.
+const MAX_HANDOVERS = 5 // auto continue's turns in a row (see handle)
+const SETTINGS = [
+  { key: 'auto.continue', label: 'AUTO CONTINUE', detail: `at the step or context limit, save the task and go on in a new turn (${MAX_HANDOVERS} in a row at most)` },
+  { key: 'loop.check', label: 'LOOP CHECK', detail: 'stop a turn that runs the same tool with the same input and result 3 times' },
+]
+const setting = (key: string) => store.getSetting(key) !== 'off'
+const settingsLine = () => telemetry(SETTINGS.map(x => [x.label, setting(x.key) ? 'ON' : 'OFF'] as [string, string]))
+async function settings() {
+  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/settings opens once the main model has finished.')}\n\n`)
+  const before = settingsLine()
+  const on = await ui.pickToggles(`${orange('設定')} ${styleText('bold', 'SETTINGS')}`, SETTINGS, SETTINGS.map(x => setting(x.key)))
+  on?.forEach((v, i) => store.setSetting(SETTINGS[i].key, v ? 'on' : 'off'))
+  ui.write(`${orangeDim('決定')} ${settingsLine()}  ${dim(on && settingsLine() !== before ? 'saved for new sessions too' : 'kept')}\n\n`)
+}
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [
   { name: '/exit', desc: 'Exit Rime', run: () => ui.close() },
@@ -327,6 +343,7 @@ const commands: Command[] = [
   { name: '/skills', desc: 'See and turn on or off the skills the agents use', run: listSkills },
   { name: '/mcp', desc: 'See, add, sign in to and turn on or off the MCP servers', run: listMcp },
   { name: '/permissions', desc: 'Ask before actions, or approve everything (bypass)', run: permissions },
+  { name: '/settings', desc: 'Auto continue and the loop check', run: settings },
 ]
 
 // The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
@@ -432,12 +449,17 @@ async function summarizeTurns() {
 
 
 let abort: AbortController | undefined // the running turn; Esc aborts it
+// Auto continue (2026-12-15): a turn that hit its limit goes on in a new turn by itself, at most MAX_HANDOVERS in a row
+// (a task that never finishes would hand over forever: that's a bigger loop); a message from the user starts the count again.
+let handovers = 0
+const continueLine = (why: string) => `Continue the task from where the last turn stopped (Rime handed over: ${why.toLowerCase()}).`
 
-async function handle(line: string, images: Image[] = []) {
+async function handle(line: string, images: Image[] = [], auto = false) {
   if (line.startsWith('/')) {
     const c = commands.find(c => c.name === line.split(' ')[0])
     return c ? c.run(line.slice(c.name.length).trim()) : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
   }
+  if (!auto) handovers = 0
   let last = '\n' // last character written, so a step row or error starts on its own line
   const out = (s: string, claude = false) => void (s && (ui.write(s, claude), (last = s.at(-1)!)))
   const own = () => (last === '\n' ? '' : '\n\n')
@@ -495,16 +517,17 @@ async function handle(line: string, images: Image[] = []) {
           afterRow = false
           return { text: m.full, images: m.images }
         }),
+      notice: text => out(`${own()}${orangeDim('引継')} ${telemetry([[text.split('  ')[0], text.split('  ').slice(1).join('  ')]])}  ${dim('asked the main model to save its progress')}\n`),
     },
     abort,
     images,
-    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')), ops: { servers: await opsServers(), model: MODELS[modelOf('ops')].id, effort: effortOf('ops', modelOf('ops'))! }, skillsOff: skillsOff(), approved: approvals() },
+    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')), ops: { servers: await opsServers(), model: MODELS[modelOf('ops')].id, effort: effortOf('ops', modelOf('ops'))! }, skillsOff: skillsOff(), approved: approvals(), loopCheck: setting('loop.check') },
   )
   abort = undefined
   if (r.error) out(`${own()}${alert(' 警告 ')} ${red(r.error)}\n`)
   // Every turn is saved, a cut-off or failed one too (Esc, an error, not signed in: its message, what it did, the calls
   // it left running, the tokens so far, and the reason in the reply), so no data goes missing (2026-12-14, asked).
-  if (!r.reply && !r.tools.length && !r.error) return void ui.write('\n') // nothing happened at all
+  if (!r.reply && !r.tools.length && !r.error && !r.handover) return void ui.write('\n') // nothing happened at all
   if (r.usage?.start) {
     // sent includes the relevant history
     if (sent.length > 4000 && r.usage.start > fixed) calibrate(sent.length, r.usage.start - fixed)
@@ -514,7 +537,10 @@ async function handle(line: string, images: Image[] = []) {
   const usage = r.usage && { ...(({ added, ...u }) => u)(r.usage), models: [...reranked, ...(r.usage.models ?? [])], ms: Date.now() - searched }
   // A cut-off turn says so in the saved reply (2026-12-14: an interrupted turn was saved as "I'll open Teams…" and read
   // as done by the next turns and by history search).
-  const reply = r.error ? [r.reply, `(${r.error.replace(/\.$/, '')}: the turn stopped here.)`].filter(Boolean).join('\n\n') : r.reply || '(no reply)'
+  const go = !!r.handover && setting('auto.continue') && handovers < MAX_HANDOVERS
+  const why = r.handover && (go ? `continuing in a new turn (${handovers + 1} of ${MAX_HANDOVERS})` : setting('auto.continue') ? `${MAX_HANDOVERS} handovers in a row; send a message to continue` : 'auto continue is off (/settings); send a message to continue')
+  const note = r.error ? `(${r.error.replace(/\.$/, '')}: the turn stopped here.)` : r.handover ? `(${r.handover}: the turn stopped here; ${why}.)` : ''
+  const reply = [r.reply, note].filter(Boolean).join('\n\n') || '(no reply)'
   const turn: Turn = { user: line, tools: r.tools, reply, tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
   turns.push(turn)
   turn.meter = meter()
@@ -523,6 +549,13 @@ async function handle(line: string, images: Image[] = []) {
   void index().then(summarizeTurns)
   ui.write(`${own()}${stats(turn)}`)
   showContext()
+  if (!r.handover) return
+  ui.write(`${orangeDim('引継')} ${telemetry([['HANDOVER', r.handover]])}  ${dim(why!)}\n\n`)
+  if (!go) return
+  handovers++
+  const next = continueLine(r.handover)
+  ui.write(echo(next))
+  return handle(next, [], true)
 }
 
 // Like Claude Code: after exiting, say how to come back to this conversation.

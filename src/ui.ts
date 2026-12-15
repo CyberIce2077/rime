@@ -515,8 +515,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const pickSkills = async (_: SkillRow[], __: string): Promise<boolean[] | undefined> => undefined // nobody to pick: the list is printed
     const pickMcp = async (_: McpRow[], __: McpAct): Promise<boolean | undefined> => undefined // nobody to pick: the list is printed
     const pickMode = async (_: string, __: { label: string; detail: string }[], ___: number): Promise<number | undefined> => undefined // piped: /permissions <mode>
+    const pickToggles = async (_: string, __: { label: string; detail: string }[], ___: boolean[]): Promise<boolean[] | undefined> => undefined // piped: the settings are printed
     const setDanger = (_: string) => {}
-    return { write: (text: string) => void out.write(text), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickMode, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
+    return { write: (text: string) => void out.write(text), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[] }
   }
 
   let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
@@ -558,7 +559,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let asking: { name: string; detail: string; always?: string; from: string; at: number; why: string; done: (d: Decision) => void } | undefined
   let danger = '' // bypass on: how far (THIS SESSION / THIS PROJECT / EVERYWHERE), signed on the status line
   // /permissions (2026-12-14, picked: the mode only): a radio list; current: the mode in force.
-  let moding: { title: string; rows: { label: string; detail: string }[]; at: number; current: number; done: (i?: number) => void } | undefined
+  let moding: { title: string; rows: { label: string; detail: string }[]; at: number; current: number; done: (i?: number) => void; on?: boolean[] } | undefined // on: a list of switches (/settings)
   const choices = (a: NonNullable<typeof asking>): ('approve' | 'always' | 'deny')[] => ['approve', ...(a.always ? (['always'] as const) : []), 'deny']
   // Questions from the main model (質問, design A picked 2026-12-13; notes, several questions, multi-select and the framed preview
   // added the same day, like Claude Code's): per question the highlighted row, your own words, the checked options and
@@ -718,12 +719,13 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     }
     if (moding) {
       const md = moding
-      const title = `${orangeDim('═══')} ${md.title} ${styleText('dim', '(↑↓ · ENTER · ESC)')} `
+      const title = `${orangeDim('═══')} ${md.title} ${styleText('dim', md.on ? '(↑↓ · SPACE ON/OFF · ENTER · ESC)' : '(↑↓ · ENTER · ESC)')} `
       live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))))
       const lw = Math.max(...md.rows.map(r => cells(r.label)))
       md.rows.forEach((r, i) => {
-        const text = `${i === md.current ? '◉' : '○'} ${r.label}${' '.repeat(lw - cells(r.label))}  `
-        live.push(clip(`${i === md.at ? orange(`❯ ${text}`) : `  ${text}`}${styleText('dim', r.detail)}`, w))
+        const mark = md.on ? (md.on[i] ? green('✓') : styleText('dim', '○')) : i === md.current ? '◉' : '○'
+        const text = `${r.label}${' '.repeat(lw - cells(r.label))}  ${md.on ? (md.on[i] ? 'ON ' : 'OFF') + '  ' : ''}`
+        live.push(clip(`${i === md.at ? orange(`❯ ${md.on ? '' : mark}`) : `  ${md.on ? '' : mark}`}${md.on ? mark : ''} ${i === md.at ? orange(text) : text}${styleText('dim', r.detail)}`, w)) // /permissions as before
       })
       live.push(orangeDim('═'.repeat(w)))
     }
@@ -1083,6 +1085,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     if (moding) {
       const md = moding
       if (key.name === 'up' || key.name === 'down') md.at = (md.at + (key.name === 'up' ? md.rows.length - 1 : 1)) % md.rows.length
+      else if (md.on && (str === ' ' || key.name === 'left' || key.name === 'right')) md.on[md.at] = !md.on[md.at]
       else if (key.name === 'return') return modeDone(md.at)
       else if (key.name === 'escape') return modeDone(undefined)
       return render()
@@ -1297,6 +1300,14 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       scroll = 0
       render()
     })
+  // A list of switches (/settings): resolves with every row's on/off (Enter), or undefined when kept (Esc).
+  const pickToggles = (title: string, rows: { label: string; detail: string }[], on: boolean[]) =>
+    new Promise<boolean[] | undefined>(done => {
+      const now = [...on]
+      moding = { title, rows, at: 0, current: -1, on: now, done: i => done(i === undefined ? undefined : now) }
+      scroll = 0
+      render()
+    })
   const setDanger = (text: string) => ((danger = text), render())
   // Closes /mcp and puts text in the input, ready to send or edit (協議 in Rime's own questions: talk to the main model).
   const prefill = (text: string) => {
@@ -1365,5 +1376,5 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
   // Shown by the next redraw (the timer redraws 10 times a second while responding). n: the live step's number.
   const setActivity = (a: Activity, n: number) => activity.set(a, n)
-  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickMode, danger: setDanger, choose, activity: setActivity, take }
+  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: setActivity, take }
 }

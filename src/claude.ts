@@ -15,7 +15,25 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { approvedSkill, APPROVED, bashPattern, forAgent, loadSkills, type Skill } from './skills.ts'
 import { looksRead, type Conn } from './mcp.ts'
-import { cap, page, RAW, type Answer, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
+import { cap, page, RAW, repeats, type Answer, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
+
+// Every SDK call: no claude.ai connectors, no Claude Code auto memory, 5-minute cache (reasons at the main query), and
+// never auto-compact: Rime rebuilds each turn from its own memory, so a turn that fills the window stops, is saved
+// and the next turn starts fresh, the same with any provider (DECISIONS.md, 2026-12-15).
+const SDK_SETTINGS = { disableClaudeAiConnectors: true, autoMemoryEnabled: false, promptCacheTtl: '5m', autoCompactEnabled: false } as const
+// Limits of one turn (2026-12-15, the user: hand over to the next turn instead of compacting). From step WRAP_STEPS of
+// MAX_STEPS, or once a step's input passes WRAP_AT of the window, the main model is asked (with the next tool result) to
+// save its progress with update_state and end with CONTINUE_MARK; at STOP_AT of the window Rime stops the turn itself.
+// Either way the turn comes back with handover set, and main.ts starts a fresh turn (auto continue, /settings).
+// MAX_STEPS is the runaway guard; the loop check (LOOP_REPEATS) stops a turn that is going in circles.
+const MAX_STEPS = 100
+const WRAP_STEPS = 90
+const WRAP_AT = 0.75
+const STOP_AT = 0.9
+const LOOP_REPEATS = 3
+export const CONTINUE_MARK = '[continue]'
+const wrapUp = (why: string) =>
+  `(From Rime, not the user: this turn is near its limit: ${why}. If the task is finished, finish as usual. If not, call update_state with what is done and exactly what comes next, then stop and end your reply with the line ${CONTINUE_MARK}: Rime goes on in a fresh turn with your task state.)`
 
 // The models Rime offers (/model); the default is Sonnet: in the tests of 2026-12-13 it did everything Opus did at
 // ~40% of the cost and ~55% of the time (DECISIONS.md, "Orchestration with Claude models").
@@ -76,14 +94,16 @@ export type Events = {
   // Messages the user sent while the main model worked, taken right after a tool finishes: they go in with its result, so
   // The main model reads them at its next step (DECISIONS.md, steering, 2026-12-13).
   take: () => { text: string; images: Image[] }[]
+  notice: (text: string) => void // Rime's own note in the turn (the wrap-up request)
 }
-export type Result = { reply: string; tools: ToolCall[]; usage?: Usage; error?: string }
+// handover: why the turn should go on in a new one (the step limit, the context window), when it should.
+export type Result = { reply: string; tools: ToolCall[]; usage?: Usage; error?: string; handover?: string }
 // Which Claude models do the work: model runs the steps; explorer: a cheaper model behind an explore tool that reads
 // and greps the project and returns only its answer (none: no explore tool). The advisor option (a stronger model
 // consulted mid-turn) was tested and removed on 2026-12-13: it cost about as much as Opus alone.
 // ops: the helpers for work outside the code (email, chat, issues, the browser), with the servers findServers found.
 // skillsOff: skills turned off in /skills; approved: the project's 常時 approvals (patterns).
-export type Models = { effort?: Options['effort']; model?: string; explorer?: string | null; explorerEffort?: Effort; ops?: { servers: OpsServer[]; model: string; effort: Effort }; skillsOff?: string[]; approved?: string[] }
+export type Models = { effort?: Options['effort']; model?: string; explorer?: string | null; explorerEffort?: Effort; ops?: { servers: OpsServer[]; model: string; effort: Effort }; skillsOff?: string[]; approved?: string[]; loopCheck?: boolean }
 
 // A path inside the project folder, or an error: write and edit stay in the folder Rime started in.
 export function inside(cwd: string, path: string) {
@@ -172,7 +192,7 @@ async function oneShot(prompt: string, system: string, model: string, role: stri
     prompt,
     options: {
       model, systemPrompt: system, tools: [], settingSources: [], strictMcpConfig: true, maxTurns: 1,
-      settings: { disableClaudeAiConnectors: true, autoMemoryEnabled: false, promptCacheTtl: '5m' }, persistSession: false,
+      settings: SDK_SETTINGS, persistSession: false,
     },
   }))
     if (m.type === 'result') {
@@ -233,7 +253,7 @@ async function worker({ role, prompt, system, model, effort, cwd, abort, options
     prompt,
     options: {
       model, effort, systemPrompt: system, cwd, tools: [], strictMcpConfig: true, settingSources: [],
-      settings: { disableClaudeAiConnectors: true, autoMemoryEnabled: false, promptCacheTtl: '5m' }, persistSession: false, abortController: abort, maxTurns: 20,
+      settings: SDK_SETTINGS, persistSession: false, abortController: abort, maxTurns: 20,
       ...options,
     },
   })) {
@@ -369,7 +389,7 @@ function startHelper(key: string, servers: OpsServer[], model: string, effort: E
     prompt: input(),
     options: {
       model, effort, systemPrompt: role.system, cwd, strictMcpConfig: true, settingSources: [],
-      settings: { disableClaudeAiConnectors: true, autoMemoryEnabled: false, promptCacheTtl: '5m' }, persistSession: false, abortController: abort, maxTurns: 20,
+      settings: SDK_SETTINGS, persistSession: false, abortController: abort, maxTurns: 20,
       tools: ['ToolSearch'],
       env: { ...process.env, ENABLE_TOOL_SEARCH: 'true' },
       mcpServers: { rime, ...Object.fromEntries(servers.map(s => [s.name, proxy(s.conn, abort.signal)])) },
@@ -528,6 +548,11 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   const pending = new Set<Promise<unknown>>()
   let calls = 0
   let returned = false
+  let window = 200_000 // the main model's context window, asked of the SDK when the turn starts
+  let wrapping = '' // why the main model should wrap up (told once, with the next tool result)
+  let told = false
+  let stopped: { error?: string; handover?: string } | undefined // Rime stopped the turn: a loop, or the window almost full
+  const stop = (why: NonNullable<typeof stopped>) => void ((stopped ??= why), abort.abort())
   const wrap =
     <A>(name: string, input: (a: A) => string, f: (a: A) => string | Promise<string>, view = (s: string) => s) =>
     async (a: A) => {
@@ -553,9 +578,12 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
       if (returned) return { content: [{ type: 'text' as const, text: seen }], isError } // the turn was already saved
       tools.push(call)
       events.tool(call, seen, Date.now() - started, isError)
+      if (models.loopCheck !== false && repeats(tools, call) >= LOOP_REPEATS)
+        stop({ error: `Loop check: ${name.toUpperCase()} ${call.input.split('\n')[0].slice(0, 60)} ran ${LOOP_REPEATS} times with the same result; stopped` })
       // Written to the CLI before the result, on the same pipe: queued there when the result lands, so the next
       // step has them (checked with a real turn, 2026-12-13). After a tool result there is always a next step.
       for (const m of events.take()) send(userMessage(m.text, m.images))
+      if (wrapping && !told) (told = true), events.notice(`WRAP UP  ${wrapping}`), send(userMessage(wrapUp(wrapping)))
       show({ phase: 'thinking', tool: undefined, detail: undefined, thought: '' }) // The main model reads the result next
       return { content: [{ type: 'text' as const, text: seen }], isError }
     }
@@ -670,7 +698,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   let last = { input: 0, output: 0 } // the latest step
   let error: string | undefined
   try {
-    for await (const m of query({
+    const q = query({
       prompt: input(),
       options: {
         model,
@@ -689,13 +717,15 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         // folder would be injected (Rime has its own project memory). Cache: 5-minute writes ($5/MTok) instead of the
         // subscription default of 1 hour ($8): Rime rebuilds its message every turn, so only the ~2.2k fixed part
         // could outlive a turn; cache writes were 52% of a 22-turn session's cost (DECISIONS.md, 2026-12-13).
-        settings: { disableClaudeAiConnectors: true, autoMemoryEnabled: false, promptCacheTtl: '5m' },
+        settings: SDK_SETTINGS,
         persistSession: false, // Rime keeps the history; nothing goes to ~/.claude/projects
         includePartialMessages: true,
         abortController: abort,
-        maxTurns: 100,
+        maxTurns: MAX_STEPS,
       },
-    })) {
+    })
+    q.getContextUsage({ detail: 'summary' }).then(u => void (window = u.rawMaxTokens || window), () => {})
+    for await (const m of q) {
       if (m.type === 'stream_event' && m.event.type === 'content_block_delta' && m.event.delta.type === 'text_delta') {
         reply += m.event.delta.text
         events.text(m.event.delta.text)
@@ -726,6 +756,10 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         so.cached += u.cache_read_input_tokens ?? 0
         so.written += u.cache_creation_input_tokens ?? 0
         start ||= last.input
+        const step = now.step + 1
+        const full = Math.round((last.input / window) * 100)
+        if (last.input >= STOP_AT * window) stop({ handover: `CONTEXT ${full}%` })
+        else if (!wrapping && (step >= WRAP_STEPS || last.input >= WRAP_AT * window)) wrapping = step >= WRAP_STEPS ? `STEP ${step} OF ${MAX_STEPS}` : `CONTEXT ${full}%`
         streamed = 0
         thinking = 0
         blocks.length = 0
@@ -751,13 +785,15 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         const input = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
         const thinking = Object.values(m.modelUsage).reduce((n, x) => n + (x.thinkingTokens ?? 0), 0)
         usage = { input, cached: u.cache_read_input_tokens, written: u.cache_creation_input_tokens, output: u.output_tokens, thinking, steps: m.num_turns, start, cost: m.total_cost_usd + helper.cost, added: last.input + last.output - start, ...(helper.cost && { helper }), models: [...tokensOf('main', m.modelUsage).map(x => (x.model === model ? x : { ...x, role: 'sdk' })), ...helpers] }
-        if (m.subtype !== 'success') error ??= m.errors.join(' ') || m.subtype
+        if (m.subtype === 'error_max_turns') stopped ??= { handover: `STEP LIMIT ${MAX_STEPS}` }
+        else if (m.subtype !== 'success') error ??= m.errors.join(' ') || m.subtype
         close() // the CLI exits once its input ends
       }
     }
   } catch (e) {
     error = abort.signal.aborted ? 'Interrupted.' : (e as Error).message
   }
+  if (stopped) error = stopped.error // Rime's own stop: a loop is an error, a handover isn't
   // Cut off: wait a moment for calls winding down, record the rest as interrupted, and count the tokens from what each
   // step reported (the backend's final usage never came), the helpers' calls included.
   if (pending.size) await Promise.race([Promise.allSettled([...pending]), new Promise(ok => setTimeout(ok, 3000))])
@@ -765,5 +801,8 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   for (const c of running.values()) tools.push({ ...c, output: `(interrupted while running${error ? `: ${error}` : ''})` })
   if (!usage && (so.input || helpers.length))
     usage = { ...so, steps: now.step, start, cost: helper.cost, added: last.input + last.output - start, partial: true, ...(helper.cost && { helper }), models: [...(so.input ? [{ role: 'main', model, ...so }] : []), ...helpers] }
-  return { reply: reply.trim(), tools, usage, error }
+  // The main model wrapped up as asked: it ends with the mark (taken out of the reply).
+  const marked = !stopped && !error && told && reply.trim().endsWith(CONTINUE_MARK)
+  const handover = stopped?.handover ?? (marked ? wrapping : undefined)
+  return { reply: (marked ? reply.trim().slice(0, -CONTINUE_MARK.length) : reply).trim(), tools, usage, error, ...(handover && { handover }) }
 }
