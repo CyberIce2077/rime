@@ -610,7 +610,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           return changes.length > 1 ? `edited (${changes.length} changes)` : 'edited'
         })),
       tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. Anything that may take more than a couple of minutes, or doesn't end on its own, runs in the background: set background and a description (e.g. builds, deploys, test suites, waiting on CI or another service, watchers, servers, conversions): it runs on across turns, you get a job number, read its output or stop it with the job tool, and Rime tells you when it ends.`,
-        { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional(), description: z.string().optional().describe('with background: a few words the user sees in the jobs panel, e.g. "Deploy to icebox"') },
+        { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional(), description: z.string().optional().describe('with background: a few words the user sees in the jobs panel, e.g. "Deploy to staging"') },
         wrap('bash', a => a.command, async a => {
           // Said plainly: the main model read "denied" as "hands off this file" and stopped editing it (2026-12-12).
           if (main.denied('bash', a.command)) throw new Error("Rime's skills don't allow this command. Don't try another way; tell the user.")
