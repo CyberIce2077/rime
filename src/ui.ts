@@ -1332,7 +1332,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         }
       } else if (key.name === 'left' || key.name === 'right') r.at = (r.at + (key.name === 'left' ? r.options.length - 1 : 1)) % r.options.length
       else if (key.name === 'tab' && o.level !== undefined) o.level = (o.level + 1) % p.names.length
-      else if (key.name === 'return' || key.name === 'escape') return pickDone(key.name === 'return')
+      else if (key.name === 'return' || key.name === 'escape') return pickDone(true) // a change counts once made, like Claude Code: Esc closes, it doesn't undo
       return render()
     }
     if (asking) {
@@ -1497,11 +1497,11 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       scroll = 0
       render()
     })
-  // A list of switches (/settings): resolves with every row's on/off (Enter), or undefined when kept (Esc).
+  // A list of switches (/settings): resolves with every row's on/off when closed (Enter or Esc: a switch counts once flipped).
   const pickToggles = (title: string, rows: { label: string; detail: string }[], on: boolean[]) =>
     new Promise<boolean[] | undefined>(done => {
       const now = [...on]
-      moding = { title, rows, at: 0, current: -1, on: now, done: i => done(i === undefined ? undefined : now) }
+      moding = { title, rows, at: 0, current: -1, on: now, done: () => done(now) }
       scroll = 0
       render()
     })
@@ -1558,7 +1558,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       scroll = 0
       render()
     })
-  // Resolves with each row's model and every option's effort, or undefined when cancelled. names: the effort levels.
+  // Resolves with each row's model and every option's effort when closed (Enter or Esc), undefined on Ctrl+C. names: the effort levels.
   const pickModel = (rows: Choice[], names: readonly string[]) =>
     new Promise<Picked | undefined>(done => {
       picking = { rows: rows.map(r => ({ ...r, options: r.options.map(o => ({ ...o })) })), row: Math.max(0, rows.findIndex(r => r.options.length > 1)), names, done }

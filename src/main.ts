@@ -140,11 +140,17 @@ const effortOf = (r: Role, m: ModelName): Effort | undefined => {
 }
 let model = modelOf('main')
 let effort = effortOf('main', model)!
-const decided = () => {
+// Commands are global, not per session (2026-12-16, the user: "just like claude"): what /model or /permissions saved,
+// in this window or another Rime, is read again before every message and command.
+const refresh = () => {
   model = modelOf('main')
   effort = effortOf('main', model)!
   ui.header(header())
-  ui.write(`${orangeDim('決定')} ${rolesLine()}  ${dim('saved for new sessions too')}\n\n`)
+  showBypass()
+}
+const decided = (before = '') => {
+  refresh()
+  ui.write(`${orangeDim('決定')} ${rolesLine()}  ${dim(rolesLine() === before ? 'kept' : 'saved for new sessions too')}\n\n`)
 }
 // Each role's model (and effort), as KEY:VALUE pairs: MAIN:OPUS/HIGH  EXPLORE:HAIKU/LOW …
 const rolesLine = () => telemetry(roles.map(r => [ROLES[r].label, `${modelOf(r).toUpperCase()}${effortOf(r, modelOf(r)) ? `/${effortOf(r, modelOf(r))!.toUpperCase()}` : ''}`] as [string, string]))
@@ -162,6 +168,7 @@ async function setModel(arg: string) {
         detail: telemetry([['COST', MODELS[c].cost.padEnd(3)]]) + (c === ROLES[r].model ? `  ${dim('DEFAULT')}` : ''),
       })),
     }))
+    const before = rolesLine()
     const p = await ui.pickModel([...rows, { name: 'SEARCH', at: 0, options: [{ label: 'BGE-SMALL 1.5', detail: dim('LOCAL  fixed') }] }], EFFORTS)
     // Cancelled: say what stays, like Claude Code's "Kept model as …" (a bare ❯ /model line looked broken, 2026-12-13).
     if (!p) return ui.write(`${orangeDim('決定')} ${rolesLine()}  ${dim('kept')}\n\n`)
@@ -169,7 +176,7 @@ async function setModel(arg: string) {
       store.setSetting(`model.${r}`, choices(r)[p.at[i]])
       choices(r).forEach((c, j) => p.levels[i][j] !== undefined && store.setSetting(`effort.${r}.${c}`, EFFORTS[p.levels[i][j]!]))
     })
-    return decided()
+    return decided(before)
   }
   if (!m || !choices('main').includes(m) || (e && !isEffort(e)))
     return ui.write(`${alert(' 警告 ')} ${red(`Unknown ${m && choices('main').includes(m) ? `effort ${e}` : `model ${m}`}.`)} Models: ${choices('main').join(', ')}; efforts: ${EFFORTS.join(', ')}.\n\n`)
@@ -470,6 +477,7 @@ let handovers = 0
 const continueLine = (why: string) => `Continue the task from where the last turn stopped (Rime handed over: ${why.toLowerCase()}).`
 
 async function handle(line: string, images: Image[] = [], auto = false) {
+  refresh()
   if (line.startsWith('/')) {
     const c = commands.find(c => c.name === line.split(' ')[0])
     return c ? c.run(line.slice(c.name.length).trim()) : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
