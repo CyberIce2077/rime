@@ -15,6 +15,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import { approvedSkill, APPROVED, bashPattern, forAgent, loadSkills, type Skill } from './skills.ts'
 import { looksRead, type Conn } from './mcp.ts'
 import { BASH_MAX, BASH_TIMEOUT, readJob, run, startJob } from './jobs.ts'
+import { startTask, taskAnswer, type TaskCtl } from './tasks.ts'
 import { cap, page, RAW, repeats, type Answer, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
 
 // Every SDK call: no claude.ai connectors, no Claude Code auto memory, 5-minute cache (reasons at the main query), and
@@ -50,7 +51,8 @@ export type Effort = (typeof EFFORTS)[number]
 // effort: the default for roles whose effort matters. Summary and rerank have none (removed again 2026-12-13): one short
 // step with a one-line or one-array answer, low effort changed nothing (1.97 vs 1.98 s), and the rerank test ran without.
 export const ROLES = {
-  main: { label: 'MAIN', choices: ['sonnet', 'opus'], model: 'sonnet', effort: 'high' },
+  // Opus 5.5 at medium, like Claude Code's default (the user, 2026-12-16; was Sonnet high).
+  main: { label: 'MAIN', choices: ['sonnet', 'opus'], model: 'opus', effort: 'medium' },
   explore: { label: 'EXPLORE', choices: ['haiku', 'sonnet'], model: 'haiku', effort: 'low' },
   // Haiku: all 3 real asks right (Linear, Outlook, Teams), Sonnet 9–36× the cost and no faster (DECISIONS.md, 2026-12-14).
   ops: { label: 'OPS', choices: ['haiku', 'sonnet'], model: 'haiku', effort: 'low' },
@@ -234,8 +236,9 @@ const saved = (text: string) => { const path = text.match(SAVED)?.[1]; try { ret
 
 // A helper: a cheaper model in its own query, own steps, own small context, with only the tools its job needs; the
 // main model gets its answer. used: its tokens and the SDK's API-price estimate, added to the turn's usage.
-type Worker = { role: string; prompt: string; system: string; model: string; effort: Effort; cwd: string; abort: AbortController; options: Partial<Options> }
-async function worker({ role, prompt, system, model, effort, cwd, abort, options }: Worker) {
+// watch: sees every message (a background task turns them into its steps).
+type Worker = { role: string; prompt: string; system: string; model: string; effort: Effort; cwd: string; abort: AbortController; options: Partial<Options>; watch?: (m: SDKMessage) => void }
+async function worker({ role, prompt, system, model, effort, cwd, abort, options, watch }: Worker) {
   let answer = ''
   let used = { input: 0, output: 0, cost: 0 }
   let models: ModelTokens[] = []
@@ -248,6 +251,7 @@ async function worker({ role, prompt, system, model, effort, cwd, abort, options
       ...options,
     },
   })) {
+    watch?.(m)
     if (m.type === 'user' && Array.isArray(m.message.content))
       for (const b of m.message.content)
         if (b.type === 'tool_result') raw.push(saved(typeof b.content === 'string' ? b.content : (b.content ?? []).map(c => (c.type === 'text' ? c.text : `[${c.type}]`)).join('\n')))
@@ -411,7 +415,8 @@ export function usedSince(seen: ModelUse, now: ModelUse): ModelTokens[] {
 }
 
 // earlier: results handed over in full (an earlier helper's output), so this one doesn't search again.
-async function ops(task: string, servers: OpsServer[], model: string, effort: Effort, cwd: string, abort: AbortController, events: OpsEvents, skills: Skill[], earlier: string[] = []) {
+// extra: a background task's message watcher and its longer time limit.
+async function ops(task: string, servers: OpsServer[], model: string, effort: Effort, cwd: string, abort: AbortController, events: OpsEvents, skills: Skill[], earlier: string[] = [], extra: { watch?: (m: SDKMessage) => void; timeout?: number } = {}) {
   const key = [servers.map(s => s.name).sort().join(','), model, effort].join('|')
   const warm = helpers.get(key)
   const kept = !!warm && !warm.busy
@@ -432,11 +437,12 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
   h.send(h.calls ? `New task. Look again for it: what you found for earlier tasks may be out of date.\n\n${brief}` : brief)
   h.calls++
   try {
-    const deadline = Date.now() + OPS_TIMEOUT
+    const deadline = Date.now() + (extra.timeout ?? OPS_TIMEOUT)
     let timer: NodeJS.Timeout | undefined
     const next = () => Promise.race([h.next(), new Promise<'timeout'>(ok => (timer = setTimeout(() => ok('timeout'), deadline - Date.now())))]).finally(() => clearTimeout(timer))
     for (let r = await next(); r !== 'timeout' && !r.done; r = await next()) {
       const m = r.value
+      extra.watch?.(m)
       if (m.type === 'assistant') {
         const u = m.message.usage
         h.context = u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
@@ -458,7 +464,7 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
       }
     }
     if (!answer && Date.now() >= deadline) {
-      answer = `helper stopped after ${Math.round(OPS_TIMEOUT / 1000)} s without finishing (a page may never have finished loading). Tell the user what it couldn't check; what it read so far is in its full output.`
+      answer = `helper stopped after ${Math.round((extra.timeout ?? OPS_TIMEOUT) / 1000)} s without finishing (a page may never have finished loading). Tell the user what it couldn't check; what it read so far is in its full output.`
       h.close()
     }
     if (!answer) answer = abort.signal.aborted ? 'helper stopped (interrupted)' : 'helper failed: it ended without an answer'
@@ -474,14 +480,14 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
   if (helpers.get(key) === h && KEEP_MS > 0 && h.context < CONTEXT_CAP && !abort.signal.aborted) h.timer = setTimeout(h.close, KEEP_MS).unref()
   else h.close()
   // A kept helper whose query had already ended (e.g. the SDK's step limit over its calls): once more, with a fresh one.
-  if (kept && !raw.length && answer.endsWith('ended without an answer')) return ops(task, servers, model, effort, cwd, abort, events, skills, earlier)
+  if (kept && !raw.length && answer.endsWith('ended without an answer')) return ops(task, servers, model, effort, cwd, abort, events, skills, earlier, extra)
   return { answer, used, raw, models, kept } // used.cost: not split out of the SDK's running total (cost isn't shown any more)
 }
 
 // The explorer: a helper with read and grep only.
 const EXPLORE_HINT = 'To find or understand code, ask explore first instead of reading and grepping yourself: a faster model does the looking and only its answer enters your context. Read yourself only the lines you are about to edit.'
 const EXPLORE_MAX = 4000 // characters of the answer the main model sees
-function explore(question: string, cwd: string, model: string, effort: Effort, abort: AbortController, skills: Skill[]) {
+function explore(question: string, cwd: string, model: string, effort: Effort, abort: AbortController, skills: Skill[], watch?: (m: SDKMessage) => void) {
   const role = forAgent(skills, 'explore')
   const server = createSdkMcpServer({
     name: 'files',
@@ -504,8 +510,40 @@ Answer only what was asked, briefly, with file:line references and the exact cod
     system: role.system,
     model, effort, cwd, abort,
     options: { mcpServers: { files: server }, allowedTools: ['mcp__files__read', 'mcp__files__grep', 'mcp__files__skill'] },
+    watch,
   })
 }
+
+// A background helper's steps for the panel (D-A), from its messages: a tool call shows as live until its result comes
+// back, then it's a finished step; a thinking block is a step of its own.
+const HELPER_KANJI: Record<string, string> = { read: '解析', read_saved: '解析', grep: '探索', ToolSearch: '探索', ask: '質問', skill: '技能' }
+function stepsOf(ctl: TaskCtl) {
+  const open = new Map<string, [string, string]>()
+  let counted = ''
+  const label = (name: string, input: Record<string, unknown>) => {
+    const bare = name.slice(name.lastIndexOf('__') + 2)
+    const server = name.startsWith('mcp__') && !name.startsWith('mcp__files__') && !name.startsWith('mcp__rime__') ? name.slice(5, name.lastIndexOf('__')).toUpperCase() + ' ' : ''
+    const first = Object.values(input).find(v => typeof v === 'string') as string | undefined
+    return [HELPER_KANJI[bare] ?? '作戦', `${server}${server ? bare : bare.toUpperCase()}${first ? `  ${first.split('\n')[0].slice(0, 80)}` : ''}`] as [string, string]
+  }
+  return (m: SDKMessage) => {
+    if (m.type === 'assistant' && m.message.id !== counted) {
+      counted = m.message.id // one call can come as several messages with the same usage
+      const u = m.message.usage
+      ctl.used(u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + u.output_tokens)
+    }
+    if (m.type === 'assistant')
+      for (const b of m.message.content) {
+        if (b.type === 'thinking' && b.thinking.trim()) ctl.step('思考', b.thinking.trim().split('\n')[0].replace(/\*\*/g, ''))
+        if (b.type === 'tool_use') { const l = label(b.name, b.input as Record<string, unknown>); open.set(b.id, l); ctl.live(...l) }
+      }
+    if (m.type === 'user' && Array.isArray(m.message.content))
+      for (const b of m.message.content) if (b.type === 'tool_result' && open.has(b.tool_use_id)) ctl.step(...open.get(b.tool_use_id)!), open.delete(b.tool_use_id)
+  }
+}
+const BACKGROUND_OPS_TIMEOUT = 15 * 60_000 // a background ops task may take longer than one inside a turn
+const modelLabel = (id: string) => Object.values(MODELS).find(m => m.id === id)?.label ?? id
+const tokensIn = (ms: ModelTokens[]) => ms.reduce((n, m) => n + m.input + m.output, 0)
 
 export async function claudeTurn(prompt: string, cwd: string, events: Events, abort: AbortController, images: Image[] = [], models: Models = {}): Promise<Result> {
   const { effort = DEFAULT_EFFORT, model = MODELS[DEFAULT_MODEL].id, explorer = EXPLORER, explorerEffort = ROLES.explore.effort, ops: opsHelper } = models
@@ -515,7 +553,11 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   let helper = { input: 0, output: 0, cost: 0 } // the helpers' calls this turn (explore, ops)
   // This turn's ops outputs in full, as "ops 1", "ops 2" (saved ones get "output N" handles after the turn).
   const opsOut: string[] = []
-  const lookup = (handle: string) => { const n = handle.match(/^ops #?(\d+)$/)?.[1]; return n ? opsOut[Number(n) - 1] : events.open(handle) }
+  const lookup = (handle: string) => {
+    const n = handle.match(/^ops #?(\d+)$/)?.[1]
+    const h = handle.match(/^helper #?(\d+)$/)?.[1] // a background helper's whole answer
+    return n ? opsOut[Number(n) - 1] : h ? taskAnswer(Number(h)) : events.open(handle)
+  }
   const helpers: ModelTokens[] = [] // each helper call's tokens by model (for /stats)
   const paid = (r: { used: { input: number; output: number; cost: number }; models: ModelTokens[] }) =>
     void ((helper = { input: helper.input + r.used.input, output: helper.output + r.used.output, cost: helper.cost + r.used.cost }), helpers.push(...r.models))
@@ -649,6 +691,33 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           const answer = s.split(RAW)[0]
           return (answer.length > OPS_MAX ? answer.slice(0, OPS_MAX) + '\n[answer cut]' : answer) + (s.includes(RAW) ? `\n[full output: ops ${opsOut.indexOf(s) + 1}]` : '') // by content: parallel ops calls finish in any order
         }))] : []),
+      ...(explorer || (opsHelper && servers.length) ? [tool('delegate', `Hand a task to a helper model that works on it in the background while you and the user go on${explorer ? ': explore reads and greps the project' : ''}${opsHelper && servers.length ? `${explorer ? ', ' : ': '}ops works with the connected services (name the servers it needs)` : ''}. For side work that takes a while and that your next step doesn't wait on: research across the code, going through issues or a mailbox, drafting replies. Rime gives you its answer when it's done, as a new message (open helper N for all of it). Helpers don't edit code. description: a few words the user sees in the background panel.`,
+        {
+          helper: z.enum([...(explorer ? ['explore'] : []), ...(opsHelper && servers.length ? ['ops'] : [])] as [string, ...string[]]), task: z.string().describe('a real brief: what to find or do, and what to report back'), description: z.string(),
+          ...(servers.length ? { servers: z.array(z.enum(servers.map(s => s.name) as [string, ...string[]])).optional().describe('for ops: the servers it needs') } : {}),
+        },
+        wrap('delegate', a => `${a.helper}: ${a.description}`, a => {
+          const named = servers.filter(s => (a as { servers?: string[] }).servers?.includes(s.name))
+          if (a.helper === 'ops' && !named.length) throw new Error('name the servers the ops helper needs')
+          const who = a.helper === 'ops' ? `OPS · ${named.map(s => s.name.toUpperCase()).join(', ')}` : 'EXPLORE'
+          const helperModel = a.helper === 'ops' ? opsHelper!.model : explorer!
+          return startTask({
+            who, title: a.description, brief: a.task, model: modelLabel(helperModel),
+            run: async ctl => {
+              const stop = new AbortController()
+              ctl.signal.addEventListener('abort', () => stop.abort())
+              // Its requests and questions name it, so the user knows a background helper is asking.
+              const as = (from = 'OPS') => `HELPER ${ctl.id} · ${from}`
+              const bg = { ask: (n: string, d: string, al?: string, from?: string) => events.ask(n, d, al, as(from)), approve: events.approve, choose: (qs: Question[]) => events.choose(qs.map(q => ({ ...q, from: as(q.from) }))) }
+              const r = a.helper === 'ops'
+                ? await ops(a.task, named, opsHelper!.model, opsHelper!.effort, cwd, stop, bg, skills, [], { watch: stepsOf(ctl), timeout: BACKGROUND_OPS_TIMEOUT })
+                : { ...(await explore(a.task, cwd, explorer!, explorerEffort, stop, skills, stepsOf(ctl))) }
+              const said = r.answer.trim() || 'helper failed: it ended without an answer' // never an empty message to the main model
+              const answer = said + (r.raw.length ? RAW + r.raw.join('\n\n') : '')
+              return { answer, tokens: tokensIn(r.models), failed: /^(helper|worker) (failed|stopped)/.test(said) }
+            },
+          })
+        }))] : []),
       tool('ask', `Ask the user 1–4 questions while you work, when decisions are theirs to make. Each: 2–4 options (the recommended one first, with '(recommended)' in its label), each with a short description and, when it helps to compare, a preview (code, a layout sketch, a config); multiSelect when several can apply. The user picks, or answers in their own words, may add a note, or skips. Don't ask what you can decide yourself.`,
         ASK_INPUT,
         wrap('ask', a => a.questions.map(q => q.question).join(' / '), a => askUser(events.choose, a.questions, 'MAIN'))),
@@ -704,7 +773,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         cwd,
         tools: [], // no built-in tools
         mcpServers: { rime: server },
-        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill'].map(t => `mcp__rime__${t}`),
+        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'delegate', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill'].map(t => `mcp__rime__${t}`),
         strictMcpConfig: true,
         settingSources: [], // ~/.claude/settings.json can't change model, tools or hooks
         // Connectors: ~75k tokens of schemas per step otherwise. Auto memory: Claude Code's MEMORY.md for this

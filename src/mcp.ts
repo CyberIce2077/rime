@@ -224,7 +224,8 @@ export const connectAll = (cwd: string, off: string[] = []): Promise<Conn[]> =>
 // most), keep the tokens, then connect.
 const browser = (url: string) => void spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }).unref()
 // open: how the sign-in page is shown (the browser; a test passes its own).
-export async function signIn(name: string, source: Conn['source'], config: ServerConfig, open = browser): Promise<Conn> {
+// signal: Esc in /mcp cancels the wait for the browser (2026-12-16: Rime sat on it for 3 minutes with no way out).
+export async function signIn(name: string, source: Conn['source'], config: ServerConfig, open = browser, signal?: AbortSignal): Promise<Conn> {
   if (!config.url) return connect(name, source, config)
   const auth = new Auth(name)
   const t = transport(config, auth) as StreamableHTTPClientTransport
@@ -235,7 +236,7 @@ export async function signIn(name: string, source: Conn['source'], config: Serve
   } catch (e) {
     if (!auth.opened) return { name, source, config, status: 'failed', error: (e as Error).message, tools: [], reads: [] }
     try {
-      await t.finishAuth(await callback(name, auth.opened, auth.redirectUrl, open))
+      await t.finishAuth(await callback(name, auth.opened, auth.redirectUrl, open, signal))
     } catch (e) {
       return { name, source, config, status: 'needs-auth', error: (e as Error).message, tools: [], reads: [] }
     }
@@ -288,7 +289,7 @@ const back = () => {
 }
 
 // Listens for the redirect, then opens the browser on the sign-in page; resolves with the code.
-const callback = (name: string, page: URL, redirect: string, open: (url: string) => void) =>
+const callback = (name: string, page: URL, redirect: string, open: (url: string) => void, signal?: AbortSignal) =>
   new Promise<string>((ok, no) => {
     const server = createServer((req, res) => {
       res.setHeader('Connection', 'close') // or server.close() waits ~3 s for the browser's keep-alive
@@ -302,7 +303,10 @@ const callback = (name: string, page: URL, redirect: string, open: (url: string)
       got.get('code') ? ok(got.get('code')!) : no(new Error(got.get('error') ?? 'no code'))
     })
     const timer = setTimeout(() => (done(), no(new Error('sign-in timed out'))), 180_000)
-    const done = () => (clearTimeout(timer), server.close())
+    const cancel = () => (done(), no(new Error('sign-in cancelled')))
+    const done = () => (clearTimeout(timer), signal?.removeEventListener('abort', cancel), server.close())
+    if (signal?.aborted) return cancel()
+    signal?.addEventListener('abort', cancel, { once: true })
     server.on('error', e => (done(), no(e)))
     server.listen(CALLBACK_PORT, '127.0.0.1', () => open(page.href))
   })

@@ -11,14 +11,15 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { styleText } from 'node:util'
 import { claudeTurn, EFFORTS, fromConn, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
-import { assemble, calibrate, cap, historyTokens, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
+import { assemble, calibrate, cap, historyTokens, RAW, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL } from './embed.ts'
 import { attachJobs, jobsNote, onJobChange } from './jobs.ts'
+import { listTasks, onTaskChange } from './tasks.ts'
 import { pickSession, titleCard } from './picker.ts'
 import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
-import { addServer, clipboard, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
+import { addServer, clipboard, configs, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
 import { GATE, hitLine, openStore } from './store.ts'
-import { ADD, alert, kn, redrawStats, runtime, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
+import { ADD, alert, kn, mcpMark, redrawStats, runtime, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
@@ -34,7 +35,23 @@ const imported = importClaude()
 const mcpOff = () => JSON.parse(store.getSetting('mcp.off') ?? '[]') as string[]
 let conns = connectAll(project, mcpOff())
 // What the ops helpers get this turn: the connected servers.
-const opsServers = async () => (await conns).filter(c => c.status === 'connected').map(fromConn)
+// The config files can change while Rime runs (2026-12-16: the main model added a server to ~/.rime/mcp.json and /mcp
+// never showed it): before each message and when /mcp opens, new servers are connected, removed ones closed, changed
+// ones connected again; the rest keep their connection.
+async function syncServers() {
+  const list = await conns
+  const off = mcpOff()
+  const same = (c: Conn, config: unknown) => JSON.stringify(c.config) === JSON.stringify(config)
+  const want = [...configs(project)]
+  const next = want.map(([name, { source, config }]) => {
+    const had = list.find(c => c.name === name)
+    return had && had.source === source && same(had, config) ? had : off.includes(name) ? { name, source, config, status: 'off' as const, tools: [], reads: [] } : connect(name, source, config)
+  })
+  for (const c of list) if (!want.some(([n, { config }]) => n === c.name && same(c, config))) void c.client?.close()
+  conns = Promise.all(next)
+  await conns
+}
+const opsServers = async () => (await syncServers(), (await conns).filter(c => c.status === 'connected').map(fromConn))
 process.on('exit', () => void conns.then(cs => cs.forEach(c => c.client?.close()))) // stdio servers end with their stdin anyway
 
 const dim = (s: string) => styleText('dim', s)
@@ -100,6 +117,7 @@ const id = resumed?.id ?? randomUUID()
 let vectors = store.vectors && hasModel()
 const turns: Turn[] = resumed?.turns ?? []
 let chatSaved = !!resumed && store.chat(id).length > 0 // the conversation is in rime.db (table chat): the session can be resumed
+let prompted = false // a message went to the AI in this run: the session is saved from then on
 
 let memory = store.getState(project, null) // shared by every session of this project
 let state = store.getState(project, id) // this session's task state
@@ -200,7 +218,7 @@ async function mcpRows() {
   return [
     { section: '', name: 'ADD SERVER', key: ADD, on: true, cols: mcpNotes.get(ADD) ?? 'paste a command, URL or JSON from its instructions', tools: [] },
     ...own.map(c => ({
-      section: c.source === 'USER' ? `USER  ${USER_FILE.replace(home, '~')}` : 'PROJECT  .rime/mcp.json', name: c.name.padEnd(nameW), key: c.name, on: c.status !== 'off',
+      section: c.source === 'USER' ? `USER  ${USER_FILE.replace(home, '~')}` : 'PROJECT  .rime/mcp.json', name: c.name.padEnd(nameW), key: c.name, on: c.status !== 'off', state: c.status,
       cols: `${KIND(c).padEnd(9)}  ${{ connected: 'CONNECTED ', 'needs-auth': 'NEEDS AUTH', failed: 'FAILED    ', off: 'OFF       ' }[c.status]}  ${c.status === 'connected' && needsToken(c.config) ? `NO TOKEN  ENTER:PASTE TOKEN${mcpNotes.has(c.name) ? `  ${mcpNotes.get(c.name)}` : ''}` : c.status === 'connected' ? counts(c.tools.length, c.reads.length) : c.status === 'needs-auth' ? 'ENTER:SIGN IN' : c.status === 'failed' ? `ENTER:RECONNECT  ${c.error ?? ''}` : ''}`,
       tools: tools(c.tools.map(t => t.name), c.reads, n => c.tools.find(t => t.name === n)?.description?.split('\n')[0] ?? ''),
     })),
@@ -235,9 +253,15 @@ async function addFromMcp() {
   }
   const source = scope.picked[0] === 'THIS PROJECT' ? ('PROJECT' as const) : ('USER' as const)
   let conn = await connect(chosen, source, parsed.config)
-  if (conn.status === 'needs-auth') conn = await signIn(chosen, source, parsed.config)
+  if (conn.status === 'needs-auth') conn = await signingIn(() => signIn(chosen, source, parsed.config, undefined, signing!.signal))
   conns = Promise.resolve([...(await conns), conn])
   ui.write(`${orangeDim('決定')} ${telemetry([['MCP', chosen.toUpperCase()], [kind, conn.status === 'connected' ? `CONNECTED  ${conn.tools.length} TOOLS` : conn.status.toUpperCase()]])}  ${dim(`saved in ${USER_FILE.replace(home, '~')}`)}\n\n`)
+}
+// The sign-in under way, so Esc in /mcp can cancel it.
+let signing: AbortController | undefined
+const signingIn = async (f: () => Promise<Conn>) => {
+  signing = new AbortController()
+  try { return await f() } finally { signing = undefined }
 }
 async function mcpAct(key: string, what: 'toggle' | 'enter') {
   if (key === ADD) return (await addFromMcp(), mcpRows())
@@ -264,15 +288,16 @@ async function mcpAct(key: string, what: 'toggle' | 'enter') {
       conns = Promise.resolve(list.map(x => (x === c ? fresh : x)))
     }
   } else if (c && (c.status === 'needs-auth' || c.status === 'failed')) {
-    const fresh = c.status === 'needs-auth' ? await signIn(c.name, c.source, c.config) : await connect(c.name, c.source, c.config)
+    const fresh = c.status === 'needs-auth' ? await signingIn(() => signIn(c.name, c.source, c.config, undefined, signing!.signal)) : await connect(c.name, c.source, c.config)
     conns = Promise.resolve(list.map(x => (x === c ? fresh : x)))
   }
   return mcpRows()
 }
 async function listMcp() {
   if (abort) return ui.write(`${alert(' 警告 ')} ${red('/mcp opens once the main model has finished.')}\n\n`)
+  await syncServers()
   const rows = await mcpRows()
-  if (!(await ui.pickMcp(rows, mcpAct))) return ui.write(rows.filter(r => r.key !== ADD).map(r => `${r.on ? '✓' : '○'} ${r.name}  ${r.cols}`).join('\n') + '\n\n') // piped: the list
+  if (!(await ui.pickMcp(rows, mcpAct, () => signing?.abort()))) return ui.write(rows.filter(r => r.key !== ADD).map(r => `${mcpMark(r)} ${r.name}  ${r.cols}`).join('\n') + '\n\n') // piped: the list
   if (mcpTalked) return void (mcpTalked = false) // handed over to the main model: the input holds the message
   const now = (await mcpRows()).filter(r => r.key !== ADD) // the + ADD SERVER row isn't a server
   ui.write(`${orangeDim('決定')} ${telemetry([['MCP', `${now.filter(r => /CONNECTED /.test(r.cols)).length}/${now.length} CONNECTED`]])}  ${dim('saved for new sessions too')}\n\n`)
@@ -450,6 +475,9 @@ async function handle(line: string, images: Image[] = [], auto = false) {
     return c ? c.run(line.slice(c.name.length).trim()) : ui.write(`${alert(' 警告 ')} ${red(`Unknown command ${line}.`)} Type / to see the commands.\n\n`)
   }
   if (!auto) handovers = 0
+  // The first message to the AI saves the session and gives it its id at once, not when the turn ends (2026-12-16: the
+  // header still said SESSION:NEW while the main model was asking its questions).
+  if (!prompted) (prompted = true), flushChat(), ui.header(header())
   let last = '\n' // last character written, so a step row or error starts on its own line
   const out = (s: string, claude = false) => void (s && (ui.write(s, claude), (last = s.at(-1)!)))
   const own = () => (last === '\n' ? '' : '\n\n')
@@ -566,6 +594,19 @@ onJobChange(e => {
   line('監視', e.kind === 'failed' ? 'FAILED' : 'ENDED', [time, ['EXIT', e.exit]], e.away ? 'while Rime was closed' : '')
   if (!e.away) ui.send(`(From Rime, not the user) Background job ${e.id} ${e.kind} (exit ${e.exit}): ${clip(e.title, 120)}. Read its output with the job tool and carry on or report.`)
 })
+// Background helper tasks, the same C-A lines with HELPER (picked 2026-12-15, docs/helpers-drafts.ts). When one ends or
+// fails, the main model gets its answer as a message (a new turn when idle); stopped by the user, it hears it next time.
+onTaskChange(e => {
+  const name = clip(e.title, 60)
+  const line = (kanji: string, what: string, pairs: [string, string][], note = '') => ui.write(`${orangeDim(kanji)} ${telemetry([[`HELPER ${e.id}`, what], ...pairs])}  ${dim(name + (note ? ` · ${note}` : ''))}\n\n`)
+  const time: [string, string] = ['TIME', runtime(e.ms)]
+  if (e.kind === 'started') return line('監視', 'STARTED', [], `${e.who} · by MAIN${listTasks().find(t => t.id === e.id)?.state === 'wait' ? ' · queued' : ''}`)
+  if (e.kind === 'stopped') return line('決定', 'STOPPED BY YOU', [time], 'X in the panel')
+  const answer = e.answer.split(RAW)[0].trim()
+  if (e.kind === 'failed') line('監視', 'FAILED', [time], clip(answer.split('\n')[0], 60))
+  else line('監視', 'ENDED', [time, ['TOKENS', kn(e.tokens)]])
+  ui.send(`(From Rime, not the user) Background helper ${e.id} (${e.who}) ${e.kind}: ${clip(e.title, 120)}. Its answer:\n\n${answer.length > 4000 ? answer.slice(0, 4000) + '\n[answer cut: open helper ' + e.id + ' for all of it]' : answer}\n\nCarry on with it or report it to the user.`)
+})
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
 // Redrawn when it changes: MODEL after /model, SESSION from NEW to the id once the first message is saved (only
@@ -603,9 +644,12 @@ if (resumed) ui.write(`${titleCard(store.sessions(project).find(r => r.id === id
 // from before (no chat saved) is rebuilt from its turns once and that is saved, so it's complete from then on.
 const pending: { text: string; md: boolean }[] = []
 let flushTimer: NodeJS.Timeout | undefined
+// A new session is saved, and gets its id, when the user first prompts the AI (2026-12-16, the user: "a new session should
+// have id only after we prompt the ai"): until then the chat waits here, so a few commands and /exit leave nothing
+// behind; the first message takes the commands before it along.
 function flushChat() {
   flushTimer = undefined
-  if (!pending.length) return
+  if (!pending.length || (!turns.length && !chatSaved && !prompted)) return
   const pieces = pending.splice(0)
   store.addChat(id, project, branch, pieces)
   if (!chatSaved) (chatSaved = true), ui.header(header()) // saved: the session can be resumed now

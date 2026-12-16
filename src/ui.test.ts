@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { stripVTControlCharacters } from 'node:util'
 import assert from 'node:assert/strict'
-import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, jobBadge, kn, redrawStats, runtime, stats, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
+import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, jobBadge, kn, mcpMark, redrawStats, runtime, stats, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
 import type { Activity } from './claude.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
@@ -210,7 +210,7 @@ test('printable: text keys type, Backspace (DEL) and control keys don\'t', () =>
 
 test('jobs panel: running times and badges that line up in the list', () => {
   assert.deepEqual([runtime(19_400), runtime(252_000), runtime(2_280_000), runtime(3_780_000)], ['19s', '4m 12s', '38m 00s', '1h 03m'])
-  for (const s of ['run', 'ok', 'fail', 'stop'] as const) assert.equal(cells(jobBadge(s)), 8)
+  for (const s of ['run', 'ok', 'fail', 'stop', 'wait'] as const) assert.equal(cells(jobBadge(s)), 8)
   assert.equal(stripVTControlCharacters(jobBadge('run', true)), ' 実行中 RUNNING ')
 })
 
@@ -230,4 +230,9 @@ test('a resumed session draws the line under each reply again from its numbers, 
   assert.equal(out[0], 'done')
   assert.equal(out[6], 'MAIN:7.0k  HELPERS:0') // no turn with that MAIN: left as saved
   assert.equal(out[8], 'MAIN:9.5k  HELPERS:0  CACHED:95%  TIME:9m 33s')
+})
+
+test('/mcp marks show the connection, not just on/off', () => {
+  const row = (state: 'connected' | 'needs-auth' | 'failed' | 'off') => ({ section: '', name: 's', key: 's', cols: '', on: state !== 'off', tools: [], state })
+  assert.deepEqual((['connected', 'needs-auth', 'failed', 'off'] as const).map(s => stripVTControlCharacters(mcpMark(row(s)))), ['✓', '△', '✗', '○'])
 })
