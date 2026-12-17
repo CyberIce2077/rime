@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { stripVTControlCharacters } from 'node:util'
 import assert from 'node:assert/strict'
-import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, jobBadge, kn, mcpMark, redrawStats, runtime, stats, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
+import { bar, boxRows, cells, clock, expand, headline, highlight, historyLabel, jobBadge, kn, marked, mcpMark, revealed, unmarked, redrawStats, runtime, stats, inputSpan, jumpLabel, lineAt, lineMove, markdown, missingBlanks, numeral, pill, printable, renderMarkdown, requestRows, selectedText, settler, stepRow, suggest, took, type Command, wordAt, wordEnd, wordStart, wordWrap, workBlock, wrap } from './ui.ts'
 import type { Activity } from './claude.ts'
 
 test('wrap splits by visible width and ignores ANSI codes', () => {
@@ -235,4 +235,15 @@ test('a resumed session draws the line under each reply again from its numbers, 
 test('/mcp marks show the connection, not just on/off', () => {
   const row = (state: 'connected' | 'needs-auth' | 'failed' | 'off') => ({ section: '', name: 's', key: 's', cols: '', on: state !== 'off', tools: [], state })
   assert.deepEqual((['connected', 'needs-auth', 'failed', 'off'] as const).map(s => stripVTControlCharacters(mcpMark(row(s)))), ['✓', '△', '✗', '○'])
+})
+
+test('a pasted text rides hidden after its placeholder: drawn as the placeholder, revealed in its place', () => {
+  const line = marked('see [Pasted text #2 +1 lines] and [Pasted text #3]', new Map([[2, 'one\ntwo']]))
+  assert.equal(unmarked(line), 'see [Pasted text #2 +1 lines] and [Pasted text #3]') // #3 isn't known: stays as it is
+  assert.equal(stripVTControlCharacters(revealed(line)), 'see one\n  two and [Pasted text #3]')
+})
+
+test('input filled to the edge: a blank row under it holds the cursor, not the rule below the box', () => {
+  assert.deepEqual(boxRows('abc', 5), ['❯ abc', ''])
+  assert.deepEqual(boxRows('ab', 5), ['❯ ab'])
 })

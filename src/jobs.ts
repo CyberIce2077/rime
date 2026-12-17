@@ -25,9 +25,16 @@ function killGroup(pid: number) {
 }
 const ending = (code: number | null, sig: NodeJS.Signals | null) => (code ? `\n[exited (exit ${code})]` : sig ? `\n[exited (signal ${sig})]` : '')
 
+// A command that sends keys to whatever app is in front (2026-12-17: the model's `osascript … key code 53` landed in
+// Rime's terminal as an Esc and stopped its own turn). While one runs, Esc doesn't stop the turn (main.ts).
+export const KEYS_TO_FRONT = /System Events[\s\S]*\b(key code|keystroke)\b|\b(cliclick|xdotool)\b/
+let keying = 0 // such commands running
+export const sendingKeys = () => keying > 0
 // A command in the foreground: its output, with how it ended when not cleanly.
 export const run = (command: string, cwd: string, signal: AbortSignal, ms = BASH_TIMEOUT) =>
   new Promise<string>(done => {
+    const keys = KEYS_TO_FRONT.test(command)
+    if (keys) keying++
     const c = start(command, cwd)
     let out = ''
     let why = ''
@@ -35,6 +42,7 @@ export const run = (command: string, cwd: string, signal: AbortSignal, ms = BASH
     const finish = (tail: string) => {
       if (finished) return
       finished = true
+      if (keys) keying--
       clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
       done(stripVTControlCharacters(out).trimEnd() + tail)

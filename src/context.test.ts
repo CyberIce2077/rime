@@ -125,10 +125,16 @@ test('turnTokens: main (with the SDK call) and helpers apart, cached share of al
   assert.deepEqual([old.main, old.helpers, old.cached], [11_360, 78_828, undefined]) // the helpers' cache share wasn't saved
 })
 
-test('the loop check counts the same tool, input and result; a new result is progress', () => {
-  const run = (output: string) => ({ name: 'bash', input: 'npm test', output })
-  const tools = [run('1 failing'), run('1 failing'), { name: 'read', input: 'a.ts', output: '1 failing' }, run('0 failing')]
-  assert.equal(repeats(tools, run('1 failing')), 2)
-  assert.equal(repeats([...tools, run('1 failing')], run('1 failing')), 3)
-  assert.equal(repeats(tools, run('0 failing')), 1)
+test('the loop check counts the same tool, input and result in a row; a new result or other work between is progress', () => {
+  const run = (output: string) => ({ name: 'bash', input: 'npm test', args: '{"command":"npm test"}', output })
+  const read = { name: 'read', input: 'a.ts', args: '{"path":"a.ts"}', output: '1 failing' }
+  assert.equal(repeats([run('1 failing'), run('1 failing'), run('1 failing')], run('1 failing')), 3) // stuck
+  assert.equal(repeats([run('1 failing'), read, run('1 failing')], run('1 failing')), 1) // work between
+  assert.equal(repeats([run('1 failing'), run('0 failing')], run('0 failing')), 1) // a new result
+  // CLICK-STATUS Notes after each rebuild (2026-12-17): the same call, other work between each.
+  const click = { name: 'computer', input: 'CLICK-STATUS Notes', args: '{"action":"click_status","app":"Notes"}', output: 'clicked s.0' }
+  assert.equal(repeats([click, run('built'), click, run('built'), click], click), 1)
+  // Three different edits of one file: the same shown input and result ("edited"), not a loop.
+  const edit = (n: number) => ({ name: 'edit', input: 'Live.swift', args: `{"path":"Live.swift","old_string":"${n}"}`, output: 'edited' })
+  assert.equal(repeats([edit(1), edit(2)], edit(3)), 0)
 })

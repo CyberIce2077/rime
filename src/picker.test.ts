@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ago, columns, matches, size } from './picker.ts'
+import { ago, columns, matches, size, textIndex } from './picker.ts'
 
 test('relative times and sizes read like Claude Code', () => {
   const now = Date.parse('2026-12-11T12:00:00Z')
@@ -36,4 +36,13 @@ test('session details line up in columns; sizes right-aligned; a missing branch 
   ])
   assert.deepEqual(columns([['now', '', '1KB', '']], 2), ['now · 1KB']) // empty columns left out
   assert.deepEqual(columns([]), [])
+})
+
+test('a click in the search box: the text index under the cell, wide characters counted as 2, past the end the end', () => {
+  assert.equal(textIndex('abc', 0), 0)
+  assert.equal(textIndex('abc', 1), 1)
+  assert.equal(textIndex('abc', 9), 3)
+  assert.equal(textIndex('霧氷x', 2), 1) // 霧 takes cells 0–1
+  assert.equal(textIndex('霧氷x', 3), 1)
+  assert.equal(textIndex('霧氷x', 4), 2)
 })

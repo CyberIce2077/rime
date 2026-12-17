@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { attachJobs, jobsNote, leaveJobs, listJobs, onJobChange, readJob, run, setJobsDir, startJob, stopJob, type JobEvent } from './jobs.ts'
+import { attachJobs, jobsNote, leaveJobs, listJobs, onJobChange, readJob, run, sendingKeys, setJobsDir, KEYS_TO_FRONT, startJob, stopJob, type JobEvent } from './jobs.ts'
 
 const dir = mkdtempSync(join(tmpdir(), 'rime-jobs-'))
 setJobsDir(join(dir, 'jobs')) // never the user's ~/.rime
@@ -112,4 +112,14 @@ test('at start, leftovers of Rimes that are gone are swept; left-running jobs an
   attachJobs('/here')
   assert.deepEqual(['1', '2', 'p'].map(k => existsSync(join(jobs, k === '1' ? `1-${gone}-1.exit` : k === '2' ? `1-${gone}-2.log` : `1-${process.ppid}-1.log`))), [false, true, true])
   setJobsDir(join(dir, 'jobs'))
+})
+
+test('a command that sends keys to the front app is known while it runs (the 警告 KEYS box holds keys back)', async () => {
+  assert.ok(KEYS_TO_FRONT.test(`osascript -e 'tell application "System Events" to key code 53'`))
+  assert.ok(KEYS_TO_FRONT.test(`osascript -e 'tell application "System Events" to keystroke "a"'`))
+  assert.ok(!KEYS_TO_FRONT.test(`osascript -e 'tell application "System Events" to tell process "Notes" to click menu bar item 1 of menu bar 2'`))
+  const running = run('sleep 0.3 # cliclick', tmpdir(), new AbortController().signal)
+  assert.equal(sendingKeys(), true)
+  await running
+  assert.equal(sendingKeys(), false)
 })

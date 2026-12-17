@@ -3,9 +3,16 @@
 
 // output is the full output; id: its handle once saved (`open output <id>` pages through it).
 export type ToolCall = { name: string; input: string; output: string; id?: number }
-// The loop check (2026-12-15): how many times this turn already ran the same tool with the same input and got the same
-// result. Three in a turn is a loop, not work (a different result, e.g. a test passing after an edit, is progress).
-export const repeats = (tools: ToolCall[], c: ToolCall) => tools.filter(t => t.name === c.name && t.input === c.input && t.output === c.output).length
+// The loop check (2026-12-15): how many times in a row, up to this one, the turn ran the same tool with the same input
+// and got the same result. Three in a row is a loop, not work. args: the tool's whole input, not the line shown.
+// Counted in a row, not across the turn (2026-12-17, two false stops in a real session: three different edits of one
+// file, each "edited", and CLICK-STATUS Notes three times, each after a rebuild: the same call again later is work).
+export type Called = ToolCall & { args: string }
+export function repeats(tools: Called[], c: Called) {
+  let n = 0
+  for (let i = tools.length - 1; i >= 0 && tools[i].name === c.name && tools[i].args === c.args && tools[i].output === c.output; i--) n++
+  return n
+}
 export type Image = { data: string; media: 'image/png' } // a pasted image, base64; sent with its message only
 // A question the main model asks mid-turn (the ask tool): 2–4 options, each with an optional description and preview;
 // multiSelect: the user may check several. The answer: the chosen options' labels and/or the user's own words, and
@@ -13,7 +20,8 @@ export type Image = { data: string; media: 'image/png' } // a pasted image, base
 // from: who asks, when it isn't the model (an MCP server's form: its name in the 質問 box's title).
 export type Question = { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[]; from?: string }
 // talk: the user ended the questions to discuss first (協議 LET'S TALK FIRST); text: what they typed, if anything.
-export type Answer = { picked: string[]; text?: string; note?: string; talk?: boolean }
+// cancel: the user pressed Esc: nothing is answered and nothing should go ahead.
+export type Answer = { picked: string[]; text?: string; note?: string; talk?: boolean; cancel?: boolean }
 // The user's answer to a permission request (提訴): approve once, always (remembered for this project), or deny with
 // what to do instead (why). Provider- and UI-independent, like Question.
 export type Decision = { ok: boolean; always?: boolean; why?: string }

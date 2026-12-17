@@ -4,9 +4,10 @@
 // every tool output passes through Rime and is capped before the model sees it. Within a turn the SDK
 // runs its own loop (steps append); between turns Rime rebuilds the prompt.
 // ponytail: no per-step stubbing (maxTurns: 1 + sessionStore) yet; add when browser screenshots land.
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { stripVTControlCharacters } from 'node:util'
 import { createSdkMcpServer, query, tool, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
@@ -16,7 +17,8 @@ import { approvedSkill, APPROVED, bashPattern, forAgent, loadSkills, type Skill 
 import { looksRead, type Conn } from './mcp.ts'
 import { BASH_MAX, BASH_TIMEOUT, readJob, run, startJob } from './jobs.ts'
 import { startTask, taskAnswer, type TaskCtl } from './tasks.ts'
-import { cap, page, RAW, repeats, type Answer, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
+import { ACTIONS, callLine, computer, LOOKS } from './mac.ts'
+import { cap, page, RAW, repeats, type Answer, type Called, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
 
 // Every SDK call: no claude.ai connectors, no Claude Code auto memory, 5-minute cache (reasons at the main query), and
 // never auto-compact: Rime rebuilds each turn from its own memory, so a turn that fills the window stops, is saved
@@ -104,7 +106,9 @@ export type Result = { reply: string; tools: ToolCall[]; usage?: Usage; error?: 
 // consulted mid-turn) was tested and removed on 2026-12-13: it cost about as much as Opus alone.
 // ops: the helpers for work outside the code (email, chat, issues, the browser), with the servers findServers found.
 // skillsOff: skills turned off in /skills; approved: the project's 常時 approvals (patterns).
-export type Models = { effort?: Options['effort']; model?: string; explorer?: string | null; explorerEffort?: Effort; ops?: { servers: OpsServer[]; model: string; effort: Effort }; skillsOff?: string[]; approved?: string[]; loopCheck?: boolean }
+// computer: the Mac tool, offered only while on in /computer; may: an app's access (never: refused, ask: the 提訴 request).
+export type Models = { effort?: Options['effort']; model?: string; explorer?: string | null; explorerEffort?: Effort; ops?: { servers: OpsServer[]; model: string; effort: Effort }; skillsOff?: string[]; approved?: string[]; loopCheck?: boolean; computer?: ComputerAccess }
+export type ComputerAccess = { may: (app: string, act: boolean) => 'yes' | 'ask' | 'never'; grant: (app: string, always: boolean) => void; used: (app: string) => void }
 
 // A path inside the project folder, or an error: write and edit stay in the folder Rime started in.
 export function inside(cwd: string, path: string) {
@@ -148,6 +152,40 @@ export function readView(full: string, offset = 0, limit = READ_LINES) {
   const lines = readFileSync(full, 'utf8').split('\n')
   if (lines.length > 1 && lines.at(-1) === '') lines.pop() // the file's final newline isn't a line
   return page(lines.map((l, i) => `${String(i + 1).padStart(6)}\t${l}`), offset, limit, 'read again')
+}
+
+// An image file the model looks at (2026-12-17, the user picked "A": read returns images): the types the API takes.
+// On macOS sips shrinks it to 1568 px on its long side, the size the API scales to anyway (a bigger one only costs).
+// ponytail: no resizing off macOS, a big image there is refused instead; add sharp or similar if Linux needs it.
+const IMAGE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }
+const IMAGE_SIDE = 1568
+const IMAGE_BYTES = 3_750_000 // 5 MB once base64
+export type Seen = { text: string; image: { data: string; mimeType: string } }
+export function readImage(full: string): Seen | undefined {
+  const mimeType = IMAGE_TYPES[extname(full).toLowerCase()]
+  if (!mimeType) return
+  const size = (f: string) => {
+    const o = execFileSync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', f], { encoding: 'utf8' })
+    return [Number(/pixelWidth: (\d+)/.exec(o)?.[1]), Number(/pixelHeight: (\d+)/.exec(o)?.[1])]
+  }
+  let file = full
+  let dims = ''
+  if (process.platform === 'darwin' && mimeType !== 'image/gif') {
+    try {
+      const [w, h] = size(full)
+      dims = `${w}×${h}`
+      if (Math.max(w, h) > IMAGE_SIDE) {
+        file = join(tmpdir(), `rime-image-${process.pid}${extname(full)}`)
+        execFileSync('sips', ['-Z', String(IMAGE_SIDE), full, '--out', file], { stdio: 'ignore' })
+        dims += `, sent as ${size(file).join('×')}`
+      }
+    } catch {
+      file = full // sips can't read it (a webp on an old macOS): sent as it is
+    }
+  }
+  const data = readFileSync(file)
+  if (data.length > IMAGE_BYTES) throw new Error(`image too large to send (${(data.length / 1e6).toFixed(1)} MB, the limit is 3.75 MB)`)
+  return { text: `image${dims && ` ${dims}`}, ${Math.round(data.length / 1000)} KB: the model sees it`, image: { data: data.toString('base64'), mimeType } }
 }
 
 // Exact string replacement; the old text must occur once unless all is set.
@@ -272,8 +310,9 @@ const ASK_INPUT = {
     options: z.array(z.object({ label: z.string(), description: z.string().optional(), preview: z.string().optional() })).min(2).max(4),
   })).min(1).max(4),
 }
-async function askUser(choose: Events['choose'], questions: Question[], from: string) {
+export async function askUser(choose: Events['choose'], questions: Question[], from: string) {
   const answers = await choose(questions.map(q => ({ ...q, from })))
+  if (answers.some(a => a?.cancel)) return "The user cancelled these questions (Esc). Don't go ahead with any of them or decide them yourself: stop and wait for the user's next message."
   const talk = answers.find(a => a?.talk)
   if (talk) return `The user ended the questions to talk first${talk.text ? `: "${talk.text}"` : ''}. Don't go ahead with any of these choices: answer them, discuss it, and ask again later if it's still needed.`
   const lines = questions.map((q, i) => {
@@ -375,7 +414,7 @@ function startHelper(key: string, servers: OpsServer[], model: string, effort: E
   }
   // The user answers the helper directly (質問), not through the main model; always loaded, not behind tool search.
   const rime = createSdkMcpServer({ name: 'rime', version: '1', alwaysLoad: true, tools: [
-    tool('ask', 'Ask the user when only they can decide. One question per decision; 2–4 options, the likeliest first; with more candidates, the 4 likeliest (the user can name another in their own words). Never list items in the question text. They pick, answer in their own words, or skip.', ASK_INPUT, async a => ({ content: [{ type: 'text' as const, text: await askUser(h.events.choose, a.questions, 'OPS') }] })),
+    tool('ask', 'Ask the user when only they can decide. One question per decision; 2–4 options, the likeliest first; with more candidates, the 4 likeliest (the user can name another in their own words). Never list items in the question text. They pick, answer in their own words, or cancel (then stop).', ASK_INPUT, async a => ({ content: [{ type: 'text' as const, text: await askUser(h.events.choose, a.questions, 'OPS') }] })),
     tool('read_saved', 'Read a tool result that was too large and saved to a file (the path after "saved to:"), 500 lines at a time; page with offset.', { path: z.string(), offset: z.number().int().min(0).optional() },
       async a => ({ content: [{ type: 'text' as const, text: (() => { try { return readView(savedFile(a.path), a.offset) } catch (e) { return `Error: ${(e as Error).message}` } })() }] })),
     ...skillTool(role.onDemand),
@@ -578,6 +617,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   // the user: "on cancel, interrupt or anything similar, it should be saved"). pending: their promises, awaited briefly
   // at the end so a call that winds down on Esc (an ops helper returning what it read) is recorded in full.
   const running = new Map<number, ToolCall>()
+  const calledAll: Called[] = [] // every call with its whole input, for the loop check
   const pending = new Set<Promise<unknown>>()
   let calls = 0
   let returned = false
@@ -587,9 +627,10 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   let stopped: { error?: string; handover?: string } | undefined // Rime stopped the turn: a loop, or the window almost full
   const stop = (why: NonNullable<typeof stopped>) => void ((stopped ??= why), abort.abort())
   const wrap =
-    <A>(name: string, input: (a: A) => string, f: (a: A) => string | Promise<string>, view = (s: string) => s) =>
+    <A>(name: string, input: (a: A) => string, f: (a: A) => string | Seen | Promise<string | Seen>, view = (s: string) => s) =>
     async (a: A) => {
       let output: string
+      let image: Seen['image'] | undefined // an image the model sees with the result; the history keeps its text
       let isError = false
       show({ phase: 'running', tool: name, detail: input(a).split('\n')[0] })
       const started = Date.now()
@@ -598,7 +639,8 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
       const work = Promise.resolve().then(() => f(a))
       pending.add(work)
       try {
-        output = await work
+        const r = await work
+        ;[output, image] = typeof r === 'string' ? [r, undefined] : [r.text, r.image]
       } catch (e) {
         output = `Error: ${(e as Error).message}`
         isError = true
@@ -607,18 +649,24 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         running.delete(id)
       }
       const call = { name, input: input(a), output }
+      const called = { ...call, args: JSON.stringify(a) }
       const seen = view(output)
-      if (returned) return { content: [{ type: 'text' as const, text: seen }], isError } // the turn was already saved
+      const content = [...(image ? [{ type: 'image' as const, ...image }] : []), { type: 'text' as const, text: seen }]
+      if (returned) return { content, isError } // the turn was already saved
       tools.push(call)
+      calledAll.push(called)
       events.tool(call, seen, Date.now() - started, isError)
-      if (models.loopCheck !== false && repeats(tools, call) >= LOOP_REPEATS)
-        stop({ error: `Loop check: ${name.toUpperCase()} ${call.input.split('\n')[0].slice(0, 60)} ran ${LOOP_REPEATS} times with the same result; stopped` })
+      // A computer action's result says only what was done (pressed "Next"), never how the app changed: pressing Next
+      // or ↓ three times is work, so they aren't counted; looking (list, screenshot) is.
+      const acted = name === 'computer' && !LOOKS.includes((a as { action: (typeof LOOKS)[number] }).action)
+      if (models.loopCheck !== false && !acted && repeats(calledAll, called) >= LOOP_REPEATS)
+        stop({ error: `Loop check: ${name.toUpperCase()} ${call.input.split('\n')[0].slice(0, 60)} ran ${LOOP_REPEATS} times in a row with the same result; stopped` })
       // Written to the CLI before the result, on the same pipe: queued there when the result lands, so the next
       // step has them (checked with a real turn, 2026-12-13). After a tool result there is always a next step.
       for (const m of events.take()) send(userMessage(m.text, m.images))
       if (wrapping && !told) (told = true), events.notice(`WRAP UP  ${wrapping}`), send(userMessage(wrapUp(wrapping)))
       show({ phase: 'thinking', tool: undefined, detail: undefined, thought: '' }) // The main model reads the result next
-      return { content: [{ type: 'text' as const, text: seen }], isError }
+      return { content, isError }
     }
 
   const server = createSdkMcpServer({
@@ -626,9 +674,9 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
     version: '1',
     // A tool a skill denies is never offered (bash is checked per command instead, for bash(...) patterns).
     tools: ([
-      tool('read', 'Read a file inside the project folder (numbered lines, 500 at a time; page with offset) or list a directory.',
+      tool('read', 'Read a file inside the project folder (numbered lines, 500 at a time; page with offset) or list a directory. An image (png, jpg, gif, webp) comes back as the image itself, for you to look at.',
         { path: z.string(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).optional() },
-        wrap('read', a => a.path, a => readView(inside(cwd, a.path), a.offset, a.limit))), // like write and edit (user, 2026-12-13)
+        wrap('read', a => a.path, a => (f => readImage(f) ?? readView(f, a.offset, a.limit))(inside(cwd, a.path)))), // like write and edit (user, 2026-12-13)
       tool('grep', 'Find lines matching a regular expression (case-insensitive) in a file or folder inside the project: path:line: text, at most 100. No approval needed. Use it to find the part of a big file, then read that part with offset and limit.',
         { pattern: z.string(), path: z.string().optional() },
         wrap('grep', a => `${a.pattern}${a.path ? ` in ${a.path}` : ''}`, a => grep(cwd, a.pattern, a.path))),
@@ -651,7 +699,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           writeFileSync(full, applyEdits(readFileSync(full, 'utf8'), changes))
           return changes.length > 1 ? `edited (${changes.length} changes)` : 'edited'
         })),
-      tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. Anything that may take more than a couple of minutes, or doesn't end on its own, runs in the background: set background and a description (e.g. builds, deploys, test suites, waiting on CI or another service, watchers, servers, conversions): it runs on across turns, you get a job number, read its output or stop it with the job tool, and Rime tells you when it ends.`,
+      tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. Anything that may take more than a couple of minutes, or doesn't end on its own, runs in the background: set background and a description (e.g. builds, deploys, test suites, waiting on CI or another service, watchers, servers, conversions): it runs on across turns, you get a job number, read its output or stop it with the job tool, and Rime tells you when it ends. Never send keystrokes or clicks to whatever app is in front (osascript with System Events 'keystroke' or 'key code', cliclick and the like): Rime runs in that terminal, and a key there reaches it (an Esc stops this turn). To drive an app, use the computer tool; its keys go to that app only.`,
         { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional(), description: z.string().optional().describe('with background: a few words the user sees in the jobs panel, e.g. "Deploy to staging"') },
         wrap('bash', a => a.command, async a => {
           // Said plainly: the main model read "denied" as "hands off this file" and stopped editing it (2026-12-12).
@@ -718,7 +766,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
             },
           })
         }))] : []),
-      tool('ask', `Ask the user 1–4 questions while you work, when decisions are theirs to make. Each: 2–4 options (the recommended one first, with '(recommended)' in its label), each with a short description and, when it helps to compare, a preview (code, a layout sketch, a config); multiSelect when several can apply. The user picks, or answers in their own words, may add a note, or skips. Don't ask what you can decide yourself.`,
+      tool('ask', `Ask the user 1–4 questions while you work, when decisions are theirs to make. Each: 2–4 options (the recommended one first, with '(recommended)' in its label), each with a short description and, when it helps to compare, a preview (code, a layout sketch, a config); multiSelect when several can apply. The user picks, or answers in their own words, may add a note, or cancels (then stop and wait for them). Don't ask what you can decide yourself.`,
         ASK_INPUT,
         wrap('ask', a => a.questions.map(q => q.question).join(' / '), a => askUser(events.choose, a.questions, 'MAIN'))),
       tool('recall', 'Search every past session of every project (keywords + meaning). Returns short hit lines.', { query: z.string() },
@@ -734,6 +782,28 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         wrap('skill', a => a.name, a => main.onDemand[a.name]))] : []),
       tool('update_state', "Replace this session's task state: goal, plan, done, todo. Keep it current.", { text: z.string() },
         wrap('update_state', () => '', a => (events.state(a.text), 'ok'))),
+      ...(models.computer ? [tool('computer', "Read and drive a running Mac app through Accessibility, and see its window. action: apps (the running apps and their windows), list (an app's elements: id, role, title, description, value), wait (until an element is there and has stopped moving), screenshot (the app's window, as an image you see), press, right_click (says what menu opened), menu (right-click element, then pick item), type (text into the focused field), key (text: a key or combo like cmd+s, return, escape), menubar (item: a path like 'View > Scientific'), click_status (the app's menu bar icon; then list to see its popup). element: a title or description (steadier) or an id from the latest list (ids change when the window does). Actions wait for their element up to timeout seconds (default 5), so no sleeps are needed. The first use of an app asks the user; an app they refused stays refused: don't work around it.",
+        { action: z.enum(ACTIONS), app: z.string().optional().describe('the app: name, bundle id or pid'), element: z.string().optional(), item: z.string().optional(), text: z.string().optional(), timeout: z.number().min(1).max(60).optional() },
+        wrap('computer', a => callLine(a), async a => {
+          const c = models.computer!
+          if (a.action !== 'apps' && a.app) {
+            const may = c.may(a.app, !LOOKS.includes(a.action))
+            if (may === 'never') throw new Error(`${a.app} is set to NEVER in /computer: leave it alone; tell the user if you need it.`)
+            if (may === 'ask') {
+              const d = await events.ask('computer', `${callLine(a)}\nFirst time in ${a.app}: approving lets the main model read, screenshot and act in ${a.app}.`, `computer(${a.app}) · THIS PROJECT`, 'MAIN')
+              if (!d.ok) throw new Error(d.why ? `the user declined ${a.app} and said: "${d.why}". Do what they said instead.` : `the user declined ${a.app}. Don't use it; ask them if you need it.`)
+              c.grant(a.app, !!d.always)
+            }
+            c.used(a.app)
+          }
+          const r = await computer(a)
+          if (typeof r === 'string') return r
+          try {
+            return readImage(r.image)!
+          } finally {
+            rmSync(r.image, { force: true })
+          }
+        }))] : []),
       tool('update_memory', 'Replace the project memory: decisions and facts every session of this folder needs.', { text: z.string() },
         wrap('update_memory', () => '', a => (events.memory(a.text), 'ok'))),
     ] as { name: string }[]).filter(t => t.name === 'bash' || !main.denied(t.name)) as Parameters<typeof createSdkMcpServer>[0]['tools'],
@@ -773,7 +843,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         cwd,
         tools: [], // no built-in tools
         mcpServers: { rime: server },
-        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'delegate', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill'].map(t => `mcp__rime__${t}`),
+        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'delegate', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill', 'computer'].map(t => `mcp__rime__${t}`),
         strictMcpConfig: true,
         settingSources: [], // ~/.claude/settings.json can't change model, tools or hooks
         // Connectors: ~75k tokens of schemas per step otherwise. Auto memory: Claude Code's MEMORY.md for this

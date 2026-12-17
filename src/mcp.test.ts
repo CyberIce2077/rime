@@ -72,6 +72,7 @@ test('MCP forms: each field a question in the 質問 box, answers typed back; sk
   assert.deepEqual(formResult(form, [undefined, undefined, undefined, undefined]), { action: 'decline' }) // team is required
   assert.deepEqual(formResult(form, [{ picked: ['CON'] }, undefined, undefined, undefined]), { action: 'accept', content: { team: 'con' } })
   assert.deepEqual(formResult(form, [{ picked: [], talk: true }, undefined, undefined, undefined]), { action: 'cancel' })
+  assert.deepEqual(formResult(form, [{ picked: ['CON'] }, { picked: [], cancel: true }, undefined, undefined]), { action: 'cancel' }) // Esc
   assert.deepEqual(formResult(form, [{ picked: ['CON'] }, { picked: [], text: 'lots' }, undefined, undefined]), { action: 'decline' }) // not a number
   assert.deepEqual(formResult(form, [{ picked: [], text: 'marketing' }, undefined, undefined, undefined]), { action: 'decline' }) // not a choice
   assert.deepEqual(formResult(form, [{ picked: [], text: 'ops' }, { picked: [], text: '3.5' }, undefined, undefined]), { action: 'decline' }) // not an integer

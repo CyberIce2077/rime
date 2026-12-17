@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyEdits, grep, inside, parsePicks, readView, replace, usedSince } from './claude.ts'
+import { applyEdits, askUser, grep, inside, parsePicks, readImage, readView, replace, usedSince } from './claude.ts'
+import { execFileSync } from 'node:child_process'
 import { looksRead } from './mcp.ts'
 
 test('replace needs a unique match unless replace_all', () => {
@@ -70,4 +71,30 @@ test("usedSince: a kept helper's call is the difference of the SDK's running tot
   assert.deepEqual(usedSince(before, after), [{ role: 'ops', model: 'claude-haiku-5-5', input: 20_268, output: 370, cached: 19_124, written: 1138 }])
   assert.deepEqual(usedSince(after, after), []) // nothing new: nothing recorded
   assert.equal(usedSince({}, before)[0].input, 34_900) // the first call: everything so far
+})
+
+test('Esc in the 質問 box: the model is told to stop, not to decide the questions itself', async () => {
+  const qs = [{ question: 'A?', options: [{ label: 'x' }, { label: 'y' }] }, { question: 'B?', options: [{ label: 'x' }, { label: 'y' }] }]
+  const out = await askUser(async () => [{ picked: [], cancel: true }, undefined], qs, 'MAIN')
+  assert.match(out, /cancelled/)
+  assert.doesNotMatch(out, /decide yourself/)
+})
+
+test('read: an image comes back as the image, shrunk to 1568 px on macOS; other files stay text', { skip: process.platform !== 'darwin' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rime-img-'))
+  const png = join(dir, 'big.png')
+  execFileSync('sips', ['-s', 'format', 'png', '-z', '2000', '3000', '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericDocumentIcon.icns', '--out', png], { stdio: 'ignore' })
+  const seen = readImage(png)!
+  assert.equal(seen.image.mimeType, 'image/png')
+  assert.match(seen.text, /^image 3000×2000, sent as 1568×1045, \d+ KB/)
+  assert.ok(Buffer.from(seen.image.data, 'base64').subarray(1, 4).toString() === 'PNG')
+  writeFileSync(join(dir, 'a.txt'), 'x')
+  assert.equal(readImage(join(dir, 'a.txt')), undefined)
+})
+
+test('a wrong option or argument prints an error and opens nothing, like Claude Code', () => {
+  const rime = (...a: string[]) => { try { execFileSync('node', ['src/main.ts', ...a], { stdio: ['ignore', 'pipe', 'pipe'] }); return 'opened' } catch (e) { return String((e as { stderr: Buffer }).stderr) } }
+  assert.equal(rime('--resumme'), "error: unknown option '--resumme'\n(Did you mean --resume?)\n")
+  assert.equal(rime('--foo'), "error: unknown option '--foo'\n")
+  assert.match(rime('--resume', 'abc', 'extra'), /^error: unexpected argument 'extra'/)
 })

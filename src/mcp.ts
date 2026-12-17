@@ -159,7 +159,7 @@ export function formQuestions(server: string, form: Form): Question[] {
 // a choice in any case), a skipped required field or an answer the field can't take declines the form (a server
 // errored on `marketing` for a choice and `3.5` for an integer, found by the UI test), 協議 LET'S TALK FIRST cancels it.
 export function formResult(form: Form, answers: (Answer | undefined)[]): ElicitResult {
-  if (answers.some(a => a?.talk)) return { action: 'cancel' }
+  if (answers.some(a => a?.talk || a?.cancel)) return { action: 'cancel' }
   const content: Record<string, string | number | boolean | string[]> = {}
   for (const [i, [key, f]] of Object.entries(form.requestedSchema.properties).entries()) {
     const a = answers[i]

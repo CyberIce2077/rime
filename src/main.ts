@@ -15,11 +15,12 @@ import { assemble, calibrate, cap, historyTokens, RAW, type ModelTokens, KEEP_TU
 import { download, embed, hasModel, MODEL } from './embed.ts'
 import { attachJobs, jobsNote, onJobChange } from './jobs.ts'
 import { listTasks, onTaskChange } from './tasks.ts'
-import { pickSession, titleCard } from './picker.ts'
+import { ago, pickSession, titleCard } from './picker.ts'
+import { check as macCheck } from './mac.ts'
 import { approvedSkill, LOCKED, loadSkills, sourceOf } from './skills.ts'
 import { addServer, clipboard, configs, connect, connectAll, importClaude, parseServerLine, setAsker, needsToken, parseToken, setEnv, signIn, TOKEN_ENV, USER_FILE, type Conn } from './mcp.ts'
 import { GATE, hitLine, openStore } from './store.ts'
-import { ADD, alert, kn, mcpMark, redrawStats, runtime, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
+import { ADD, alert, computerKanji, green, kn, mcpMark, type ComputerRow, redrawStats, runtime, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
 // A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
 // state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
@@ -60,7 +61,9 @@ const count = (s: string) => s.split('\n').length
 // LINES: the output's lines; for write, the lines of the file it wrote (its output is "wrote N lines").
 const lines = (t: ToolCall) => Number((t.name === 'write' && t.output.match(/^wrote (\d+) lines$/)?.[1]) || count(t.output))
 // seen: what the model got (later turns see every old output capped like this).
-const toolLine = (t: ToolCall, seen = cap(t.output, OLD_LINES, OLD_LINES)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry([['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
+// A read image (readImage's text): IMAGE:3000×2000→1568×1045  KB:812 instead of line counts.
+const imageOf = (t: ToolCall): [string, string][] | undefined => (m => m ? [['IMAGE', `${m[1] ?? '?'}${m[2] ? `→${m[2]}` : ''}`], ['KB', m[3]]] : undefined)(t.name === 'read' || t.name === 'computer' ? /^image(?: (\S+?)(?:, sent as (\S+))?)?, (\d+) KB/.exec(t.output) : null)
+const toolLine = (t: ToolCall, seen = cap(t.output, OLD_LINES, OLD_LINES)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry(imageOf(t) ?? [['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
 // Saved steps come back as the rows they were (turns from before steps were saved show their tool lines).
 // The main model's steps count from 1 (第壱段); Rime's own step before them (the history search) is 第零段.
 // A message sent during the turn isn't a step: it shows as the message it was (❯), where the main model got it.
@@ -76,6 +79,18 @@ try {
 
 // `rime --resume` without an id opens the session picker, like Claude Code (piped input: the most recent).
 const args = process.argv.slice(2)
+// Anything else is an error that opens nothing, like Claude Code's (2026-12-17, the user: "rime --resumme" opened a
+// new session): `error: unknown option '--resumme'` and `(Did you mean --resume?)`.
+const wrong = args[0] === '--resume' ? args[2] : args[0]
+if (wrong !== undefined) {
+  const near = (a: string, b: string) => { // edit distance at most 2
+    let row = [...Array(b.length + 1).keys()]
+    for (const [i, x] of [...a].entries()) row = row.reduce<number[]>((next, _, j) => [...next, j ? Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (x === b[j - 1] ? 0 : 1)) : i + 1], [])
+    return row[b.length] <= 2
+  }
+  console.error(wrong.startsWith('-') ? `error: unknown option '${wrong}'${near(wrong, '--resume') ? '\n(Did you mean --resume?)' : ''}` : `error: unexpected argument '${wrong}'\nUsage: rime [--resume [id]]`)
+  process.exit(1)
+}
 let resumeId = args[1]
 if (args[0] === '--resume' && !resumeId && process.stdin.isTTY && process.stdout.isTTY) {
   const picked = await pickSession({
@@ -158,7 +173,6 @@ const rolesLine = () => telemetry(roles.map(r => [ROLES[r].label, `${modelOf(r).
 async function setModel(arg: string) {
   const [m, e] = arg.toLowerCase().split(/\s+/).filter(Boolean) as [ModelName | undefined, string | undefined]
   if (!m) {
-    if (abort) return ui.write(`${alert(' 警告 ')} ${red('/model opens once the main model has finished.')}\n\n`) // it takes the input box's place
     const rows = roles.map(r => ({
       name: ROLES[r].label,
       at: choices(r).indexOf(modelOf(r)),
@@ -193,7 +207,6 @@ const approvedKey = `approved.${project}`
 const approvals = () => JSON.parse(store.getSetting(approvedKey) ?? '[]') as string[]
 const approve = (pattern: string) => void (approvals().includes(pattern) || store.setSetting(approvedKey, JSON.stringify([...approvals(), pattern])))
 async function listSkills() {
-  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/skills opens once the main model has finished.')}\n\n`)
   const all = [...loadSkills(project), ...(approvals().length ? [approvedSkill(approvals())] : [])].sort((a, b) => Number(!LOCKED.includes(a.name)) - Number(!LOCKED.includes(b.name)))
   const off = skillsOff()
   const agentW = Math.max(...all.map(s => s.agents.join(',').length))
@@ -301,7 +314,6 @@ async function mcpAct(key: string, what: 'toggle' | 'enter') {
   return mcpRows()
 }
 async function listMcp() {
-  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/mcp opens once the main model has finished.')}\n\n`)
   await syncServers()
   const rows = await mcpRows()
   if (!(await ui.pickMcp(rows, mcpAct, () => signing?.abort()))) return ui.write(rows.filter(r => r.key !== ADD).map(r => `${mcpMark(r)} ${r.name}  ${r.cols}`).join('\n') + '\n\n') // piped: the list
@@ -325,7 +337,6 @@ const ask = (name: string, detail: string, always?: string, from?: string) =>
 const MODES = ['normal', 'session', 'project', 'all'] as const
 const MODE_NAMES = ['NORMAL', 'BYPASS · THIS SESSION', 'BYPASS · THIS PROJECT', 'BYPASS · EVERYWHERE']
 async function permissions(arg: string) {
-  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/permissions opens once the main model has finished.')}\n\n`)
   const now = store.getSetting(BYPASS_ALL) === 'on' ? 3 : store.getSetting(BYPASS_HERE) === 'on' ? 2 : bypassSession ? 1 : 0
   const typed = MODES.indexOf(arg.trim().toLowerCase() as (typeof MODES)[number])
   if (arg.trim() && typed < 0) return ui.write(`${alert(' 警告 ')} ${red(`Unknown mode ${arg.trim()}.`)} Modes: ${MODES.join(', ')}.\n\n`)
@@ -342,17 +353,109 @@ async function permissions(arg: string) {
   showBypass()
   ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', MODE_NAMES[i]]])}  ${dim(i === 1 ? 'until Rime exits: requests run without asking' : i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
 }
+// /computer (2026-12-17, the user picked S-A R-A A-A from docs/computer-drafts.ts; the defaults for the rest): the tool's
+// switch (global like every command, on unless turned off: the user, 2026-12-17, "the TOOL in COMPUTER should be ON by default"), each app's access in this project (settings
+// computer.apps.<folder>: READ AND ACT, READ ONLY or NEVER, on or off, last use), and the apps approved until Rime
+// exits. One approval covers reading, screenshots and acting in an app (A-A); NEVER is refused even in bypass.
+type AppAccess = { access: number; on: boolean; last?: string } // access: an index in ACCESS (0 act, 1 read, 2 never)
+const appsKey = `computer.apps.${project}`
+const savedApps = (): Record<string, AppAccess> => JSON.parse(store.getSetting(appsKey) ?? '{}')
+const saveApps = (apps: Record<string, AppAccess>) => store.setSetting(appsKey, JSON.stringify(apps))
+const sessionApps = new Map<string, string | undefined>() // approved until Rime exits → last use
+const computerOn = () => store.getSetting('computer.on') !== 'off'
+const named = (app: string) => Object.keys(savedApps()).find(k => k.toLowerCase() === app.toLowerCase()) ?? [...sessionApps.keys()].find(k => k.toLowerCase() === app.toLowerCase()) ?? app
+const computerAccess = {
+  may(app: string, act: boolean) {
+    const s = savedApps()[named(app)]
+    if (s?.access === 2) return 'never' as const
+    if (sessionApps.has(named(app)) || (s?.on && (s.access === 0 || !act))) return 'yes' as const
+    return 'ask' as const
+  },
+  grant(app: string, always: boolean) {
+    if (!always) return void sessionApps.set(named(app), undefined)
+    saveApps({ ...savedApps(), [named(app)]: { access: 0, on: true } })
+    sessionApps.delete(named(app))
+  },
+  used(app: string) {
+    const now = new Date().toISOString()
+    const apps = savedApps()
+    if (sessionApps.has(named(app))) sessionApps.set(named(app), now)
+    else if (apps[named(app)]) saveApps({ ...apps, [named(app)]: { ...apps[named(app)], last: now } })
+  },
+}
+const TERMINAL = ({ Apple_Terminal: 'Terminal', 'iTerm.app': 'iTerm', vscode: 'Visual Studio Code', WezTerm: 'WezTerm', ghostty: 'Ghostty' } as Record<string, string>)[process.env.TERM_PROGRAM ?? ''] ?? 'your terminal'
+const appsLine = () => {
+  const all = [...Object.entries(savedApps()).map(([k, v]) => [k, v.access] as const), ...[...sessionApps.keys()].map(k => [k, 0] as const)]
+  const n = all.filter(a => a[1] !== 2).length
+  return [`${n} APP${n === 1 ? '' : 'S'} ALLOWED`, all.some(a => a[1] === 2) && `${all.filter(a => a[1] === 2).length} NEVER`].filter(Boolean).join(' · ')
+}
+async function computerScreen() {
+  if (process.platform !== 'darwin') return ui.write(`${alert(' 警告 ')} ${red('/computer needs macOS.')}\n\n`)
+  let perms: { accessibility: boolean; screenRecording: boolean }
+  try {
+    perms = await macCheck() // the first time, builds the helper (about 2 s)
+  } catch (e) {
+    return ui.write(`${alert(' 警告 ')} ${red(`/computer: ${(e as Error).message}`)}\n\n`)
+  }
+  const before = savedApps()
+  const wasOn = computerOn()
+  const pad = (t: string, n: number) => t.padEnd(n)
+  const PERMS = [
+    { key: 'perm.ax', label: 'ACCESSIBILITY', ok: perms.accessibility, what: 'read windows, press, type, keys', pane: 'Privacy_Accessibility', name: 'Accessibility' },
+    { key: 'perm.sr', label: 'SCREEN RECORDING', ok: perms.screenRecording, what: 'window screenshots', pane: 'Privacy_ScreenCapture', name: 'Screen Recording' },
+  ]
+  const view = () => {
+    const apps = savedApps()
+    const rows: ComputerRow[] = [
+      ...PERMS.map(p => ({ section: `MACOS  permissions for ${TERMINAL}, the app Rime runs in`, key: p.key, mark: p.ok ? green('✓') : red('✗'), text: `${pad(p.label, 18)}${pad(p.ok ? 'GRANTED' : 'MISSING', 9)}${p.ok ? '' : 'ENTER:OPEN SYSTEM SETTINGS · '}${p.what}` })),
+      { section: 'TOOL  its description goes to the main model only while on', key: 'tool', mark: computerOn() ? green('✓') : dim('○'), text: `${pad('COMPUTER', 18)}${pad(computerOn() ? 'ON' : 'OFF', 9)}the main model may read and drive the apps below`, off: !computerOn() },
+    ]
+    const section = 'APPS  Space on/off · Enter: access or remove · a new app asks first (提訴)'
+    for (const [name, a] of Object.entries(apps))
+      rows.push({ section, key: name, access: a.access, off: !a.on && a.access !== 2, mark: a.access === 2 ? red('✗') : a.on ? green('✓') : dim('○'), text: `${pad(name, 11)}${pad(['READ+ACT', 'READ ONLY', 'NEVER'][a.access], 11)}${pad('ALWAYS · THIS PROJECT', 23)}${a.access === 2 ? 'refused without asking' : a.on ? (a.last ? `LAST:${ago(a.last, Date.now(), true)}` : '') : 'OFF · asks again'}` })
+    for (const [name, last] of sessionApps) rows.push({ section, key: name, access: 0, mark: green('✓'), text: `${pad(name, 11)}${pad('READ+ACT', 11)}${pad('THIS SESSION', 23)}${last ? `LAST:${ago(last, Date.now(), true)}` : ''}` })
+    if (rows.length === 3) rows.push({ section, key: '', mark: ' ', text: 'none yet: the first time the main model wants an app, it asks', off: true })
+    const missing = PERMS.filter(p => !p.ok).map(p => `${p.label} MISSING`)
+    return { rows, footer: [...missing, appsLine()].join(' · ') }
+  }
+  const act = (key: string, what: 'toggle' | 'enter' | number) => {
+    const p = PERMS.find(x => x.key === key)
+    if (p) {
+      if (p.ok) return
+      execFileSync('open', [`x-apple.systempreferences:com.apple.preference.security?${p.pane}`])
+      return `Privacy & Security › ${p.name}: turn on ${TERMINAL}, then quit and reopen it`
+    }
+    if (key === 'tool') return void store.setSetting('computer.on', computerOn() ? 'off' : 'on')
+    if (!key) return
+    const apps = savedApps()
+    if (typeof what === 'number') {
+      sessionApps.delete(key)
+      if (what === 3) delete apps[key]
+      else apps[key] = { ...apps[key], access: what, on: true }
+      return void saveApps(apps)
+    }
+    if (sessionApps.has(key)) return void sessionApps.delete(key) // Space on an app approved until exit: asks again
+    if (apps[key] && apps[key].access !== 2) saveApps({ ...apps, [key]: { ...apps[key], on: !apps[key].on } })
+  }
+  if (!(await ui.pickComputer(view, act))) {
+    // piped: the permissions and the list
+    return ui.write(view().rows.map(r => `${r.mark} ${r.text}`).join('\n') + '\n\n')
+  }
+  const after = savedApps()
+  const changed = Object.keys({ ...before, ...after }).filter(k => JSON.stringify({ ...before[k], last: 0 }) !== JSON.stringify({ ...after[k], last: 0 }))
+  const word = (k: string) => (after[k] ? (after[k].access === 2 ? 'NEVER' : !after[k].on ? 'OFF' : ['READ+ACT', 'READ ONLY'][after[k].access]) : 'REMOVED')
+  ui.write(`${orangeDim('決定')} ${telemetry([['COMPUTER', computerOn() ? 'ON' : 'OFF'], ...changed.map(k => [k.toUpperCase(), word(k)] as [string, string])])}  ${dim(computerOn() === wasOn && !changed.length ? 'kept' : changed.length ? 'saved; apps for this project' : 'saved')}\n\n`)
+}
 // /settings (2026-12-15, the user: "a new screen; auto continue on by default; loop check always on, and in settings"):
 // switches saved in settings for every project and session, both on unless turned off.
 const MAX_HANDOVERS = 5 // auto continue's turns in a row (see handle)
 const SETTINGS = [
   { key: 'auto.continue', label: 'AUTO CONTINUE', detail: `at the step or context limit, save the task and go on in a new turn (${MAX_HANDOVERS} in a row at most)` },
-  { key: 'loop.check', label: 'LOOP CHECK', detail: 'stop a turn that runs the same tool with the same input and result 3 times' },
+  { key: 'loop.check', label: 'LOOP CHECK', detail: 'stop a turn that runs the same tool with the same input and result 3 times in a row' },
 ]
 const setting = (key: string) => store.getSetting(key) !== 'off'
 const settingsLine = () => telemetry(SETTINGS.map(x => [x.label, setting(x.key) ? 'ON' : 'OFF'] as [string, string]))
 async function settings() {
-  if (abort) return ui.write(`${alert(' 警告 ')} ${red('/settings opens once the main model has finished.')}\n\n`)
   const before = settingsLine()
   const on = await ui.pickToggles(`${orange('設定')} ${styleText('bold', 'SETTINGS')}`, SETTINGS, SETTINGS.map(x => setting(x.key)))
   on?.forEach((v, i) => store.setSetting(SETTINGS[i].key, v ? 'on' : 'off'))
@@ -366,6 +469,7 @@ const commands: Command[] = [
   { name: '/mcp', desc: 'See, add, sign in to and turn on or off the MCP servers', run: listMcp },
   { name: '/permissions', desc: 'Ask before actions, or approve everything (bypass)', run: permissions },
   { name: '/settings', desc: 'Auto continue and the loop check', run: settings },
+  { name: '/computer', desc: 'Let the main model read and drive Mac apps, and which apps', run: computerScreen },
 ]
 
 // The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
@@ -528,7 +632,9 @@ async function handle(line: string, images: Image[] = [], auto = false) {
       thought: (summary, ms) => row({ kanji: '思考', text: headline(summary), ms, thought: summary }),
       text: s => (afterRow && ((afterRow = false), out('\n')), out(s, true)), // The main model's markdown, styled
       tool: (c, seen, ms, failed) =>
-        row({ kanji: kanjiFor(c.name), text: `${c.name.toUpperCase()} ${c.input.split('\n')[0]}  LINES:${lines(c)}  MODEL_SEES:${count(seen)}`, ms, ...(failed && { failed }) }),
+        c.name === 'computer' // R-A: LIST Notes  ELEMENTS:38 · PRESS Notes › Record · SCREENSHOT Notes  IMAGE:1280×800
+          ? row({ kanji: computerKanji(c.input), text: `${c.input}${failed ? `  ${c.output.replace(/^Error: /, '').split('\n')[0]}` : (m => (m ? `  ELEMENTS:${m[1]}  MODEL_SEES:${count(seen)}` : ''))(/^(\d+) elements in /.exec(c.output)) + (imageOf(c) ? `  ${imageOf(c)!.map(p => p.join(':')).join('  ')}` : '')}`, ms, ...(failed && { failed }) })
+          : row({ kanji: kanjiFor(c.name), text: `${c.name.toUpperCase()} ${c.input.split('\n')[0]}  ${imageOf(c)?.map(p => p.join(':')).join('  ') ?? `LINES:${lines(c)}  MODEL_SEES:${count(seen)}`}`, ms, ...(failed && { failed }) }),
       ask,
       approve,
       choose: ui.choose,
@@ -539,7 +645,7 @@ async function handle(line: string, images: Image[] = [], auto = false) {
       take: () =>
         ui.take().map(m => {
           steps.push({ kanji: '追加', text: m.line, ms: 0, said: m.full })
-          out(`${last === '\n' ? '\n' : '\n\n'}${echo(m.line)}`)
+          out(`${last === '\n' ? '\n' : '\n\n'}${echo(m.shown)}`)
           afterRow = false
           return { text: m.full, images: m.images }
         }),
@@ -547,7 +653,7 @@ async function handle(line: string, images: Image[] = [], auto = false) {
     },
     abort,
     images,
-    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')), ops: { servers: await opsServers(), model: MODELS[modelOf('ops')].id, effort: effortOf('ops', modelOf('ops'))! }, skillsOff: skillsOff(), approved: approvals(), loopCheck: setting('loop.check') },
+    { model: MODELS[model].id, effort, explorer: MODELS[modelOf('explore')].id, explorerEffort: effortOf('explore', modelOf('explore')), ops: { servers: await opsServers(), model: MODELS[modelOf('ops')].id, effort: effortOf('ops', modelOf('ops'))! }, skillsOff: skillsOff(), approved: approvals(), loopCheck: setting('loop.check'), ...(computerOn() && process.platform === 'darwin' && { computer: computerAccess }) },
   )
   abort = undefined
   if (r.error) out(`${own()}${alert(' 警告 ')} ${red(r.error)}\n`)

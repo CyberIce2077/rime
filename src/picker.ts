@@ -8,6 +8,16 @@ import { styleText } from 'node:util'
 import type { SessionRow } from './store.ts'
 import { cells, eva02, feed, numeral, orange, orangeDim, printable, telemetry, wrap } from './ui.ts'
 
+// The index in text under a click col cells after its start (past the end: the end).
+export function textIndex(text: string, col: number) {
+  let used = 0
+  for (const [i, ch] of [...text].entries()) {
+    if (used + cells(ch) > col) return [...text].slice(0, i).join('').length
+    used += cells(ch)
+  }
+  return text.length
+}
+
 type Key = { name?: string; ctrl?: boolean; meta?: boolean }
 export type PickerOptions = {
   project: string
@@ -88,6 +98,10 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
   let sel = 0
   let top = 0 // first visible session
   let name = '' // rename input
+  let at = 0 // the cursor in the input that has focus (search or rename), an index in its text
+  // The input with focus, read and written as one (search, or the new name while renaming).
+  const field = { get: () => (mode === 'rename' ? name : query), set: (t: string) => void (mode === 'rename' ? (name = t) : (query = t)) }
+  const edit = (t: string, cursor: number) => (field.set(t), (at = cursor))
   let scroll = 0 // preview: rows scrolled up from the bottom
 
   const shown = () => matches(branchOnly ? rows.filter(r => r.branch === o.branch) : rows, query)
@@ -132,12 +146,12 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       screen.push(`  ${orange('再開')} ${bold('RESUME SESSION')}${mode === 'list' ? overflow(list.length, cap) : ''}`)
       const searching = mode === 'list' && focus === 'search'
       screen.push(...box(query ? fit(`⌕ ${query}`, bw - 4) : gray('⌕ Search…'), searching ? eva02 : orangeDim, bw))
-      if (searching) cursor = [5, 7 + Math.min(query.length, bw - 6)]
+      if (searching) cursor = [5, 7 + Math.min(cells(query.slice(0, at)), bw - 6)]
 
       if (mode === 'rename') {
         const r = list[sel]
         screen.push('', `  ${orange('改名')} ${bold('NEW SESSION NAME')}`, ...box(name ? fit(name, bw - 4) : gray(fit(r.title.split('\n')[0], bw - 4)), eva02, bw), '', `  ${gray(italic('Enter to save · Esc to cancel'))}`)
-        cursor = [10, 5 + Math.min(name.length, bw - 4)]
+        cursor = [10, 5 + Math.min(cells(name.slice(0, at)), bw - 4)]
       } else {
         // What the list shows, as KEY:VALUE: the project (unless all projects) and the branch filter.
         const filter: [string, string][] = [['PROJECT', all ? 'ALL' : basename(o.project)]]
@@ -175,10 +189,23 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
 
   return new Promise(resolve => {
     const keys = new PassThrough()
-    const onData = (b: Buffer) => feed(keys, b.toString('utf8'))
+    // A click in the search (or rename) box puts the cursor there, like Claude Code (2026-12-17, asked).
+    const onData = (b: Buffer) => {
+      const rest = b.toString('utf8').replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (_, button: string, x: string, y: string, kind: string) => {
+        const [row, from] = mode === 'rename' ? [10, 5] : [5, 7] // the text's row and first column (1-based)
+        if (+button === 0 && kind === 'M' && mode !== 'preview' && +y === row) {
+          if (mode === 'list') focus = 'search'
+          at = textIndex(field.get(), +x - from)
+          render()
+        }
+        return ''
+      })
+      if (rest) feed(keys, rest)
+    }
     const finish = (r?: SessionRow) => {
       process.stdin.off('data', onData)
       out.off('resize', render)
+      out.write('\x1b[?1000l\x1b[?1006l') // mouse reports off (the main UI turns on its own)
       if (!r) {
         out.write('\x1b[?1049l\x1b[?25h') // back to the terminal as it was
         process.stdin.setRawMode(false)
@@ -187,12 +214,22 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
       resolve(r)
     }
 
-    out.write('\x1b[?1049h') // alternate screen; the main UI stays in it after Enter
+    out.write('\x1b[?1049h\x1b[?1000h\x1b[?1006h') // alternate screen (the main UI stays in it after Enter); clicks
     process.stdin.setRawMode(true)
     process.stdin.on('data', onData)
     emitKeypressEvents(keys)
     out.on('resize', render)
 
+    // Typing, Backspace and ←→ in the input with focus, at its cursor; false for any other key.
+    function typing(str: string | undefined, key: Key) {
+      const t = field.get()
+      if (key.name === 'left') at = Math.max(0, at - 1)
+      else if (key.name === 'right') at = Math.min(t.length, at + 1)
+      else if (key.name === 'backspace') at && edit(t.slice(0, at - 1) + t.slice(at), at - 1)
+      else if (printable(str, key)) edit(t.slice(0, at) + str + t.slice(at), at + str!.length)
+      else return false
+      return true
+    }
     // Key combinations as the user asked for (DECISIONS.md, UI rules): Ctrl+A, Ctrl+B, Ctrl+R here only.
     keys.on('keypress', (str: string | undefined, key: Key = {}) => {
       const list = shown()
@@ -211,14 +248,13 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
           rows = o.list(all ? undefined : o.project)
           mode = 'list'
         } else if (key.name === 'escape') mode = 'list'
-        else if (key.name === 'backspace') name = name.slice(0, -1)
-        else if (printable(str, key)) name += str
-        else return
+        else if (!typing(str, key)) return
       } else if (key.name === 'return') {
         if (r) return finish(r)
       } else if (key.name === 'escape') {
         if (!query) return finish()
         query = ''
+        at = 0
         focus = 'list'
       } else if (key.ctrl && key.name === 'a') {
         all = !all
@@ -231,6 +267,7 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
         if (!r) return
         mode = 'rename'
         name = ''
+        at = 0
       } else if (key.name === 'up') {
         focus = 'list'
         sel = Math.max(0, sel - 1)
@@ -241,14 +278,12 @@ export function pickSession(o: PickerOptions): Promise<SessionRow | undefined> {
         if (!r) return
         mode = 'preview'
         scroll = 0
-      } else if (key.name === 'backspace') {
-        query = query.slice(0, -1)
+      } else if ((focus === 'search' && (key.name === 'left' || key.name === 'right')) || key.name === 'backspace' || printable(str, key)) {
+        if (focus === 'list') at = query.length // typing in the list goes to the end of the search
         focus = 'search'
-        sel = top = 0
-      } else if (printable(str, key)) {
-        query += str
-        focus = 'search'
-        sel = top = 0
+        const before = query
+        typing(str, key)
+        if (query !== before) sel = top = 0
       } else return
       render()
     })

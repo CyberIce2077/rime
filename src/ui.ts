@@ -1,7 +1,7 @@
 // Full-screen terminal UI like Claude Code's: the alternate screen (so exiting restores the terminal
 // exactly as it was), the conversation on top, the input pinned to the bottom, the mouse wheel scrolling
 // the conversation, mouse selection that copies on release, and "/" opening a command menu above the input.
-import { leaveJobs, listJobs, stopJob, type JobView } from './jobs.ts'
+import { leaveJobs, listJobs, sendingKeys, stopJob, type JobView } from './jobs.ts'
 import { listTasks, stopTask, type TaskView } from './tasks.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { readFileSync, rmSync } from 'node:fs'
@@ -29,6 +29,17 @@ export type McpRow = { section: string; name: string; key: string; cols: string;
 export const mcpMark = (r: McpRow) => (r.state === 'needs-auth' ? orange('△') : r.state === 'failed' ? red('✗') : r.on ? green('✓') : styleText('dim', '○'))
 export type McpAct = (key: string, what: 'toggle' | 'enter') => Promise<McpRow[]>
 export const ADD = '+add' // the /mcp row that adds a server (key)
+// /computer (S-A, 2026-12-17): rows in sections like /mcp's (section: 'NAME  subtitle'); access: an app's current one
+// (an index in ACCESS), Enter opens the radio list for it. act: Space (toggle) or Enter on a row without access (a
+// missing permission opens System Settings) or an access picked (its index); it may return a note for the state line.
+export type ComputerRow = { section: string; key: string; mark: string; text: string; off?: boolean; access?: number }
+export type ComputerView = { rows: ComputerRow[]; footer: string }
+export const ACCESS = [
+  { label: '操作 READ AND ACT', detail: 'screenshots, read the window, press, right-click, menus, type, keys' },
+  { label: '観測 READ ONLY   ', detail: 'screenshots and read the window; pressing or typing asks (提訴)' },
+  { label: '禁止 NEVER       ', detail: 'refused without asking; the main model is told to leave it alone' },
+  { label: '削除 REMOVE      ', detail: 'off the list: the next use asks again' },
+]
 export type Command = { name: string; desc: string; run: (args: string) => void | Promise<void> } // args: the text after the name
 type Key = { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean }
 // A key that types text. Not DEL (\x7f, what Backspace sends): it passes `>= ' '`, and Backspace at the start of the
@@ -271,6 +282,16 @@ export const pill = (n: number, text: string) => {
   const extra = text.split('\n').length - 1
   return extra || text.length > 800 ? `[Pasted text #${n}${extra ? ` +${extra} lines` : ''}]` : undefined
 }
+// A pasted text rides along, hidden, after its placeholder in the conversation (and so in rime.db), so a click on the
+// placeholder shows it, after a resume too (2026-12-17, the user: "clicking on [Pasted text #1 +7 lines] would reveal
+// the context same like claude"). The mark is taken out before anything is drawn.
+const PASTED = /(\[Pasted text #\d+(?: \+\d+ lines)?\])\x1b\]rime-paste;([A-Za-z0-9+/=]*)\x07/g
+export const marked = (line: string, pastes: Map<number, string>) =>
+  line.replace(PILL, (m, n: string) => (pastes.has(+n) ? `${m}\x1b]rime-paste;${Buffer.from(pastes.get(+n)!).toString('base64')}\x07` : m))
+export const unmarked = (line: string) => line.replace(PASTED, '$1')
+// Each placeholder replaced by its text, dim, the text's later lines indented like the input's.
+export const revealed = (line: string) =>
+  line.replace(PASTED, (_, __, b: string) => Buffer.from(b, 'base64').toString().split('\n').map(l => styleText('dim', l)).join('\n  '))
 export const expand = (line: string, pastes: Map<number, string>) => line.replace(PILL, (m, n: string) => pastes.get(+n) ?? m)
 
 // Where Alt+Backspace deletes back to: the word (and the spaces after it) before the cursor, or a whole
@@ -289,7 +310,10 @@ export function wordEnd(text: string, cursor: number) {
 
 // The input box's rows: the first line after the prompt, later lines (Shift+Enter) indented under it, each
 // wrapped at w cells.
-export const boxRows = (text: string, w: number, prompt = '❯') => text.split('\n').flatMap((l, i) => wrap(`${i ? ' ' : prompt} ${l}`, w))
+// A last row filled to the edge gets a blank one under it for the cursor (2026-12-17, the user's screenshot: the cursor
+// sat on the rule under the input, at column 1, once the text reached the edge).
+export const boxRows = (text: string, w: number, prompt = '❯') =>
+  (rows => (cells(rows.at(-1)!) >= w ? [...rows, ''] : rows))(text.split('\n').flatMap((l, i) => wrap(`${i ? ' ' : prompt} ${l}`, w)))
 
 // The part of the input under a mouse selection, as [from, to) in the text. Points are rows of the input box
 // (0 = its first row) and cells, the input drawn like boxRows() draws it.
@@ -342,6 +366,8 @@ export function lineMove(text: string, cursor: number, dir: -1 | 1) {
 // blue spinner, the step in kanji + English, its thinking under it); a finished step becomes one dim row.
 const TOOL_KANJI: Record<string, string> = { read: '解析', grep: '探索', explore: '探査', ops: '作戦', skill: '技能', recall: '検索', history: '検索', open: '参照', write: '書込', edit: '書込', bash: '実行', job: '監視', update_state: '記録', update_memory: '記録', ask: '質問' }
 export const kanjiFor = (tool: string) => TOOL_KANJI[tool] ?? '実行'
+// The computer tool's steps (R-A): 観測 looking (APPS, LIST, WAIT), 撮影 a screenshot, 操作 acting.
+export const computerKanji = (line: string) => (/^(APPS|LIST|WAIT)\b/.test(line) ? '観測' : /^SCREENSHOT\b/.test(line) ? '撮影' : '操作')
 const step = (n: number) => `第${numeral(n)}段`
 const SPIN = ['◢', '◣', '◤', '◥']
 // /skills' state line: what the skills that are on add to the calls, and where the user's live.
@@ -474,9 +500,11 @@ export function workBlock(a: Activity | undefined, n: number, w: number, now = D
   if (!a) return [`${spin} ${orange('接続中')} ${styleText('bold', 'CONNECTING')}`]
   if (a.phase === 'writing') return []
   const meta = dim(`${clock(now - a.since)} · ${kn(a.out)} tokens`)
-  const [kanji, label] = a.phase === 'thinking' ? ['思考', 'THINKING'] : [kanjiFor(a.tool ?? ''), (a.tool ?? 'tool').toUpperCase()]
+  const pc = a.phase !== 'thinking' && a.tool === 'computer' && a.detail ? /^(\S+) ?(.*)$/.exec(a.detail) : null // 操作中 PRESS Notes › Record
+  const [kanji, label] = a.phase === 'thinking' ? ['思考', 'THINKING'] : pc ? [computerKanji(a.detail!), pc[1]] : [kanjiFor(a.tool ?? ''), (a.tool ?? 'tool').toUpperCase()]
   const head = `${spin} ${orange(step(n))} ${orange(kanji + '中')} ${styleText('bold', label)}`
-  const detail = a.phase === 'running' && a.detail ? ' ' + clip(a.detail, w - cells(head) - cells(meta) - 3) : ''
+  const said = pc ? pc[2] : a.detail
+  const detail = a.phase === 'running' && said ? ' ' + clip(said, w - cells(head) - cells(meta) - 3) : ''
   const rows = [`${head}${detail}  ${meta}`]
   if (a.phase === 'thinking' && a.thought) {
     const text = a.thought.split('\n').map(l => l.replace(/\*\*/g, '').trim()).filter(Boolean)
@@ -572,11 +600,13 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const pickMode = async (_: string, __: { label: string; detail: string }[], ___: number): Promise<number | undefined> => undefined // piped: /permissions <mode>
     const pickToggles = async (_: string, __: { label: string; detail: string }[], ___: boolean[]): Promise<boolean[] | undefined> => undefined // piped: the settings are printed
     const setDanger = (_: string) => {}
-    return { write: (text: string) => void out.write(text), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; full: string; images: Image[] }[], send: (_: string) => {} }
+    return { write: (text: string) => void out.write(unmarked(text)), recorder: (_: ((text: string, claude: boolean) => void) | undefined) => {}, prefill: (_: string) => {}, status: (_: string) => {}, corner: (_: string) => {}, header: printOnce, close: () => process.exit(0), ask, pickModel, pickSkills, pickMcp, pickComputer: async (_: () => ComputerView, __: (key: string, what: 'toggle' | 'enter' | number) => string | undefined) => false, pickMode, pickToggles, danger: setDanger, choose, activity: (_: Activity, __: number) => {}, take: () => [] as { line: string; shown: string; full: string; images: Image[] }[], send: (_: string) => {} }
   }
 
   let header: string[] = [] // lines above the conversation, redrawn when they change (the session id appears)
   const lines: string[] = [] // finished output lines; ponytail: whole history in memory, rewrapped on every render
+  const marks = new Map<number, string>() // a line with pasted texts in it (index in lines) → the line with their marks
+  const revealing = new Set<number>() // the lines whose pasted texts are shown (clicked)
   let pending = '' // streamed output without its newline yet
   let pendingMd = false // the pending line is the main model's markdown (styled when shown and when finished)
   let md = markdown() // markdown state (code blocks) for the main model's reply; reset by Rime's own lines
@@ -634,6 +664,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let jobsTimer: NodeJS.Timeout | undefined
   // Exiting with jobs running (E-A, picked 2026-12-15): the 退出 EXIT box, like a 提訴 request.
   let exiting: { at: number } | undefined
+  let heldBack = 0 // keys held back while the model's command sends keys to the front app
+  let computing: { at: number; access?: { key: string; name: string; at: number; current: number }; note?: string; view: () => ComputerView; act: (key: string, what: 'toggle' | 'enter' | number) => string | undefined; done: () => void } | undefined
   let mcping: { rows: McpRow[]; at: number; viewing?: number; working?: string; act: McpAct; cancel?: () => void; done: (ok: boolean) => void } | undefined
   const skillList = (k: NonNullable<typeof skilling>) => k.rows.flatMap((r, i) => (r.name.toLowerCase().includes(k.search.toLowerCase()) ? [i] : [])) // names, like Claude Code's
   let histAt = history.length // the history entry shown in the input; history.length = the message being written
@@ -648,7 +680,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   let imageInClipboard = false
   let pasteCount = 0
   // input: the input box's first row and its row count (0 while the permission prompt replaces it)
-  let rendered = { rows: [] as string[], cont: [] as boolean[], at: [] as number[], last: -1, space: 0, input: { row: 0, n: 0 } }
+  let rendered = { rows: [] as string[], cont: [] as boolean[], src: [] as number[], at: [] as number[], last: -1, space: 0, input: { row: 0, n: 0 } }
 
   const width = () => (out.columns || 80) - 1 // one spare column: writing the last column breaks clear-to-end-of-line
 
@@ -666,11 +698,14 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const work = busy && !asking && !questioning ? workBlock(doing.a, doing.n, w) : []
     // Dim, like Claude Code's; each message with its own ❯, so two messages never read as one.
     const waiting = queue.flatMap(q => q.split('\n').map((l, i) => styleText('dim', `${i ? ' ' : '❯'} ${l}`)))
-    for (const l of [...header, ...lines, ...(pending ? [pendingMd ? md.peek(pending) : pending] : []), ...(work.length ? ['', ...work] : []), ...(waiting.length ? ['', ...waiting] : [])])
-      for (const [i, r] of wrap(l, w).entries()) body.push(r), cont.push(i > 0)
+    const src: number[] = [] // each conversation row's index in lines (-1: not one of them)
+    const shown = lines.map((l, i) => (revealing.has(i) ? revealed(marks.get(i)!) : l))
+    for (const [j, l] of [...header, ...shown, ...(pending ? [pendingMd ? md.peek(pending) : pending] : []), ...(work.length ? ['', ...work] : []), ...(waiting.length ? ['', ...waiting] : [])].entries())
+      for (const seg of l.split('\n')) // a revealed paste has lines of its own
+        for (const [i, r] of wrap(seg, w).entries()) body.push(r), cont.push(i > 0), src.push(j - header.length < lines.length ? j - header.length : -1)
     // At least two blank rows under whatever is last (a reply's meter, a resumed transcript, the live step), so it
     // never touches the clipboard / sync line (asked for 2026-12-12).
-    for (let i = missingBlanks(body); i > 0; i--) body.push(''), cont.push(false)
+    for (let i = missingBlanks(body); i > 0; i--) body.push(''), cont.push(false), src.push(-1)
     // Scrolled up: rows added below don't move what you're reading, and they're counted for the 受信 badge.
     const grew = w === lastWidth ? body.length - lastRows : 0
     if (scroll > 0 && grew) (scroll = Math.max(1, scroll + grew)), (unseen += Math.max(0, grew))
@@ -694,10 +729,16 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const right = [notice, corner].filter(Boolean).join('   ')
     // Always there (blank until something shows), so the input box never moves when a notice appears.
     live.push(' '.repeat(Math.max(0, w - cells(right))) + right)
+    // W-B (picked 2026-12-17, docs/waiting-drafts.ts): what waits behind the open screen, a row each above it (3 at most).
+    const behind = screenOpen() && !asking && !questioning ? boxes.map(b => b.what) : []
+    for (const x of behind.slice(0, 3))
+      live.push(clip(`${eva02('●')} ${red(x.kind)} ${styleText('bold', x.kind === '提訴' ? 'REQUEST WAITING' : 'QUESTION WAITING')} ${styleText('dim', `· ${x.from}`)}  ${styleText('dim', x.text)}  ${styleText('dim', `· close ${screenName()} to answer`)}`, w))
+    if (behind.length > 3) live.push(styleText('dim', `  +${behind.length - 3} more`))
     const inputTop = live.length + 1
     // State badge first, like Claude Code's mode: 待機 (standby) idle, a blue 審議中 (deliberating) while responding.
-    const hint = asking || exiting ? 'awaiting decision' : questioning ? 'awaiting your answer' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · esc to interrupt`
-    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exiting ? 'awaiting decision' : exitArmed ? 'Press Ctrl-C again to exit' : picking ? 'choose a model' : skilling ? skillFooter(skilling) : mcping ? (mcping.working ?? mcpFooter(mcping.rows)) : 'standby · / for commands')}`
+    const held = screenOpen() && !asking && !questioning && boxes.length ? boxes[0].what : undefined // W-B
+    const hint = held ? `${held.kind === '提訴' ? 'awaiting decision' : 'awaiting your answer'} · esc closes ${screenName()} and opens the ${held.kind === '提訴' ? 'request' : 'question'}` : asking || exiting ? 'awaiting decision' : questioning ? 'awaiting your answer' : busy && sendingKeys() ? 'holding back keys · ctrl+c to interrupt' : `responding…${queue.length ? ` · ${queue.length} queued for the next step, ↑ to edit` : ''} · ${screenOpen() ? 'esc closes this screen' : 'esc to interrupt'}`
+    const state = busy ? `${onBlue(' 審議中 ')} ${styleText('bold', eva02(clock(Date.now() - busySince)))} ${styleText('dim', hint)}` : `${orangeDim(' 待機 ')} ${styleText('dim', exiting ? 'awaiting decision' : exitArmed ? 'Press Ctrl-C again to exit' : picking ? 'choose a model' : skilling ? skillFooter(skilling) : mcping ? (mcping.working ?? mcpFooter(mcping.rows)) : computing ? (computing.note ?? computing.view().footer) : 'standby · / for commands')}`
     if (asking) {
       // The permission prompt takes the input box's place, between double rules (docs/DESIGN.md).
       // Keys in the title like 履歴 HISTORY 15/15 (↑↓) in the input's top rule (asked for 2026-12-12).
@@ -777,6 +818,27 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       const room = Math.max(3, h - 9) // the list scrolls with the selection
       const from = Math.min(Math.max(0, selectedLine - room + 2), Math.max(0, lines.length - room))
       live.push(...lines.slice(from, from + room), orangeDim('═'.repeat(w)))
+    }
+    if (computing && !asking && !questioning) {
+      const c = computing
+      const head = (t: string, keys: string) => (s => s + orangeDim('═'.repeat(Math.max(0, w - cells(s)))))(`${orangeDim('═══')} ${orange('操縦')} ${t} ${styleText('dim', keys)} `)
+      if (c.access) {
+        live.push(head(`${styleText('bold', c.access.name.toUpperCase())} ${styleText('dim', '·')} ${styleText('bold', 'THIS PROJECT')}`, '(↑↓ · ENTER · ESC BACK)'))
+        ACCESS.forEach((x, i) => live.push(clip(`${i === c.access!.at ? orange(`❯ ${i === c.access!.current ? '◉' : '○'} ${x.label}`) : `  ${i === c.access!.current ? '◉' : '○'} ${x.label}`}  ${styleText('dim', x.detail)}`, w)))
+      } else {
+        live.push(head(styleText('bold', 'COMPUTER'), '(↑↓ · SPACE ON/OFF · ENTER OPEN / ACCESS · ESC)'))
+        const rows = c.view().rows
+        rows.forEach((r, i) => {
+          if (r.section !== rows[i - 1]?.section) {
+            const [name, ...rest] = r.section.split('  ')
+            if (i) live.push('')
+            live.push(`${styleText('bold', orange(name))}  ${styleText('dim', rest.join('  '))}`)
+          }
+          const t = clip(r.text, w - 4)
+          live.push(`${i === c.at ? orange('❯') : ' '} ${r.mark} ${i === c.at ? orange(t) : r.off ? styleText('dim', t) : t}`)
+        })
+      }
+      live.push(orangeDim('═'.repeat(w)))
     }
     if (moding) {
       const md = moding
@@ -859,7 +921,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       const q = qz.qs[qz.i]
       const st = qz.each[qz.i]
       const many = qz.qs.length > 1
-      const keys = `↑↓${many ? ' · ←→ QUESTIONS' : ''}${q.multiSelect ? ' · SPACE SELECT' : ''} · N NOTE · ENTER · ESC · TYPE TO ANSWER`
+      const keys = `↑↓${many ? ' · ←→ QUESTIONS' : ''}${q.multiSelect ? ' · SPACE SELECT' : ''} · N NOTE · ENTER · ESC CANCEL · TYPE TO ANSWER`
       const title = `${orangeDim('═══')} ${orange('質問')} ${styleText('bold', 'QUESTION')}${many ? styleText('dim', ` ${qz.i + 1}/${qz.qs.length}`) : ''} ${styleText('dim', '·')} ${styleText('bold', (q.from ?? 'MAIN').toUpperCase())} ${styleText('dim', `(${keys})`)} `
       live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))))
       const headerOf = (x: Question, j: number) => clip((x.header || `Q${j + 1}`).toUpperCase(), 12)
@@ -902,7 +964,18 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (st.note || qz.noting) live.push(wrap(`${orange('NOTE:')} ${st.note}${qz.noting ? styleText('dim', '▏ (ENTER KEEP · ESC CLEAR)') : ''}`, w)[0])
       live.push(orangeDim('═'.repeat(w)))
     }
-    const inputRows = asking || picking || skilling || mcping || moding || questioning || jobbing || exiting ? [] : boxRows(input, w, orange('❯'))
+    // 警告 KEYS (2026-12-17, the user: a notice "in the place where we typically ask for permissions"): while the model's
+    // command sends keys to the app in front (osascript System Events, cliclick), they can land in Rime's terminal:
+    // its `key code 53` stopped its own turn as an Esc. Every key but Ctrl+C is held back until the command ends.
+    const guarding = busy && !asking && !questioning && sendingKeys()
+    if (!guarding) heldBack = 0
+    if (guarding) {
+      const title = `${orangeDim('═══')} ${orange('警告')} ${styleText('bold', 'KEYS')} ${styleText('dim', '·')} ${styleText('bold', 'MAIN')} ${styleText('dim', '(CTRL+C STOPS THE REPLY)')} `
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...wordWrap("The model's command is sending keys to the app in front, which can be this terminal. Rime holds back every key until the command ends, so none of them stops the reply or lands in your input.", w))
+      if (heldBack) live.push(telemetry([['KEYS HELD BACK', heldBack]]))
+      live.push(orangeDim('═'.repeat(w)))
+    }
+    const inputRows = guarding || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting || computing ? [] : boxRows(input, w, orange('❯'))
     // The top rule: on the left where you are in the history, like Claude Code's "History 100/100"; on the
     // right, while scrolled up, the way back down (click the rule).
     // While editing pulled-back messages, a label in the history's place: they're sent only when queued again.
@@ -910,7 +983,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const left = editing && busy && input ? `${orangeDim('─── ')}${editLabel} ` : histAt < history.length ? `${orangeDim('─── ')}${historyLabel(histAt + 1, history.length)} ` : ''
     const jump = scroll > 0 ? ` ${jumpLabel(unseen)}${orangeDim(' ───')}` : ''
     const top = left + orangeDim('─'.repeat(Math.max(0, w - cells(left) - cells(jump)))) + jump
-    if (!asking && !picking && !skilling && !mcping && !moding && !questioning && !jobbing && !exiting) live.push(top, ...inputRows, rule)
+    if (!guarding && !asking && !picking && !skilling && !mcping && !moding && !questioning && !jobbing && !exiting && !computing) live.push(top, ...inputRows, rule)
     // One row, cut at the edge. The bypass sign is placed by column (CHA), not padded, and ends 2 columns short of the
     // rule: padded to the full width, Terminal.app showed an empty row under the status line (2026-12-15).
     const running = bgItems().filter(busyItem).length
@@ -925,13 +998,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     const view = body.slice(first, end)
     while (view.length < space) view.push('')
     const at = [...view, ...live].map((_, s) => (s >= space ? body.length + s - space : first + s < end ? first + s : -1))
-    rendered = { rows: [...body, ...live], cont: [...cont, ...live.map(() => false)], at, last: end > first ? end - 1 : -1, space, input: { row: body.length + inputTop, n: inputRows.length } }
+    rendered = { rows: [...body, ...live], cont: [...cont, ...live.map(() => false)], src, at, last: end > first ? end - 1 : -1, space, input: { row: body.length + inputTop, n: inputRows.length } }
 
     // Cursor (1-based) at the end of the input before it, wrapped the same way as the input itself.
     const before = boxRows(input.slice(0, cursor), w)
     let row = space + inputTop + before.length
-    let col = cells(before.at(-1)!) + 1
-    if (col > w) (row++, (col = 1))
+    const col = cells(before.at(-1)!) + 1
     const [a, b] = sel ? ordered(sel.a, sel.b) : []
     const mark = (r: string, s: number) => {
       const i = at[s]
@@ -939,7 +1011,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       return highlight(r, i === a.row ? a.col : 0, i === b.row ? b.col + 1 : Infinity)
     }
     const screen = [...view, ...live].slice(0, h).map((r, s) => mark(r, s) + '\x1b[0m\x1b[K').join('\r\n')
-    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${asking || picking || skilling || mcping || moding || questioning || jobbing || exiting ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
+    out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${guarding || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting || computing ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
   }
 
   // claude: the text is the main model's reply (markdown, styled line by line); anything else is Rime's own and ends a
@@ -954,7 +1026,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     for (const [i, p] of parts.entries()) {
       const asMd = claude || (i === 0 && pendingMd)
       if (!asMd) md = markdown()
-      const line = asMd ? md.line(p) : p
+      if (!asMd && p.includes('\x1b]rime-paste;')) marks.set(lines.length, p)
+      const line = asMd ? md.line(p) : unmarked(p)
       if (line !== null) lines.push(line)
     }
     pendingMd = !!pending && (claude || (!parts.length && pendingMd))
@@ -994,7 +1067,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     busySince = Date.now()
     activity.reset()
     ticker = setInterval(render, 100) // the timer ticks; redraws stay at 10 a second
-    write(echo(line))
+    write(echo(marked(line, pastes)))
     try {
       await onSubmit(full, consume(line))
     } finally {
@@ -1011,10 +1084,10 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     return sent
   }
   // The waiting messages, for the main model's next step: as typed (for the transcript), in full, with their images.
-  const take = () => queue.splice(0).map(line => ({ line, full: expand(line, pastes), images: consume(line) }))
+  const take = () => queue.splice(0).map(line => ({ line, shown: marked(line, pastes), full: expand(line, pastes), images: consume(line) }))
   // A message from Rime itself (a background job ended, 2026-12-15): sent like one of the user's, now when idle, or with
   // the next tool while the main model works (or after a screen like /model closes, at the next turn).
-  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting ? (queue.push(line), render()) : submit(line, true))
+  const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting || computing ? (queue.push(line), render()) : submit(line, true))
   // ↑: the last waiting message back into the input (above what's being typed), to edit or clear.
   const unqueue = () => queue.length && (set([queue.pop()!, input].filter(Boolean).join('\n')), (editing = true))
   // Esc / Ctrl+C while responding: stop, and every waiting message goes back into the input instead of being sent.
@@ -1063,6 +1136,15 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     }, 50)
   }
 
+  // A click on a pasted text's placeholder shows the text in its place; a click on the shown text hides it again.
+  function reveal(p: Point) {
+    const i = rendered.src[p.row]
+    if (i === undefined || !marks.has(i)) return false
+    if (revealing.has(i)) return revealing.delete(i)
+    const row = stripVTControlCharacters(rendered.rows[p.row])
+    const on = [...row.matchAll(PILL)].some(m => (at => p.col >= at && p.col < at + m[0].length)(cells(row.slice(0, m.index))))
+    return on && !!revealing.add(i)
+  }
   // Like Claude Code: drag to select, double-click a word, triple-click a line; release copies. A click
   // without a drag clears the selection.
   function mouse(button: number, x: number, y: number, release: boolean) {
@@ -1072,6 +1154,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       if (!dragging || !sel) return
       dragging = false
       const empty = clicks === 1 && sel.a.row === sel.b.row && sel.a.col === sel.b.col
+      if (empty && reveal(sel.a)) return void ((sel = undefined), render())
       const text = empty ? '' : selectedText(rendered.rows, rendered.cont, sel.a, sel.b)
       if (!text) return void ((sel = undefined), render())
       copy(text)
@@ -1086,6 +1169,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       clicks = now - lastClick.t < 400 && x === lastClick.x && y === lastClick.y ? (clicks % 3) + 1 : 1
       lastClick = { t: now, x, y }
       if (!p) return
+      // A click in the input box puts the cursor there, like Claude Code (2026-12-17, asked); a drag still selects.
+      const { row, n } = rendered.input
+      if (clicks === 1 && p.row >= row && p.row < row + n) (cursor = inputSpan(input, width(), { row: p.row - row, col: p.col }, { row: p.row - row, col: p.col })[0]), (selected = 0)
       sel = clicks === 2 ? wordAt(rendered.rows, rendered.cont, p) : clicks === 3 ? lineAt(rendered.cont, p.row) : { a: p, b: p }
       dragging = !!sel
     } else if (button === 32 && dragging && sel) {
@@ -1120,11 +1206,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
 
   function ctrlC() {
     if (asking) return answer({ ok: false })
-    if (questioning) return finish() // skips the questions not answered yet
+    if (questioning) return cancelQuestions()
     if (exiting) return exitDone(2) // no to all: stay
     if (picking) return pickDone(false)
     if (skilling) return skillsDone()
     if (mcping) return mcping.cancel?.(), mcpDone()
+    if (computing) return computerDone()
     if (moding) return modeDone(undefined)
     if (jobbing) return jobsDone()
     if (input) return set(''), (histAt = history.length), render() // first clears the input, even while responding
@@ -1231,6 +1318,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     // (asked for): it stops a reply, denies a request, clears the input, and on an empty input exits when
     // pressed twice. It's also the way out if the input misbehaves (raw mode swallows the terminal's interrupt).
     if (key.ctrl && key.name === 'c') return ctrlC()
+    if (busy && sendingKeys()) return void (heldBack++, render()) // the 警告 KEYS box: the model's keys may land here
     if (key.ctrl && key.name === 'v' && !asking && !questioning) return void pasteClipboard() // asked for: paste, images too, like Claude Code
     // Backspace or Delete on a selection inside the input box deletes the selected text, like Claude Code.
     const cut = !asking && !questioning && sel && (key.name === 'backspace' || key.name === 'delete') ? inputSelection() : undefined
@@ -1238,6 +1326,24 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     if (cut) {
       input = input.slice(0, cut[0]) + input.slice(cut[1])
       cursor = cut[0]
+      return render()
+    }
+    if (computing) {
+      const c = computing
+      const rows = c.view().rows
+      c.note = undefined
+      if (c.access) {
+        const ax = c.access
+        if (key.name === 'up' || key.name === 'down') ax.at = (ax.at + (key.name === 'up' ? ACCESS.length - 1 : 1)) % ACCESS.length
+        else if (key.name === 'return') (c.note = c.act(ax.key, ax.at)), (c.access = undefined), (c.at = Math.min(c.at, c.view().rows.length - 1))
+        else if (key.name === 'escape') c.access = undefined
+        return render()
+      }
+      const r = rows[c.at]
+      if (key.name === 'up' || key.name === 'down') c.at = (c.at + (key.name === 'up' ? rows.length - 1 : 1)) % rows.length
+      else if (key.name === 'escape') return computerDone()
+      else if (str === ' ' && r) c.note = c.act(r.key, 'toggle')
+      else if (key.name === 'return' && r) r.access !== undefined ? (c.access = { key: r.key, name: r.key, at: r.access, current: r.access }) : (c.note = c.act(r.key, 'enter'))
       return render()
     }
     if (moding) {
@@ -1275,7 +1381,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         if (own && !typed && !checked.length) return render() // nothing to send yet
         const picked = own || checked.length ? checked : [q.options[st.at].label]
         return answered({ picked, ...(typed && { text: typed }), ...(st.note.trim() && { note: st.note.trim() }) })
-      } else if (key.name === 'escape') return answered(undefined)
+      } else if (key.name === 'escape') return cancelQuestions()
       else if (own && key.name === 'backspace') st.typed = st.typed.slice(0, -1)
       else if (!own && !talk && str === 'n') qz.noting = true
       else if (!own && !talk && q.multiSelect && str === ' ') void (st.checked.has(st.at) ? st.checked.delete(st.at) : st.checked.add(st.at))
@@ -1437,6 +1543,15 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     qz.i = next
     render()
   }
+  // Esc or Ctrl+C (2026-12-17, the user: "I wanted to cancel … Esc didn't cancel and rime assume my blank answer"):
+  // no answer goes back, every question ends, and the reply stops like Esc anywhere else in a turn; a background
+  // helper's questions (from HELPER …) stop only that helper's question, the main model keeps working.
+  function cancelQuestions() {
+    const qz = questioning!
+    qz.answers = qz.answers.map((_, j) => (j === qz.i ? { picked: [], cancel: true } : undefined))
+    finish()
+    if (busy && !/^HELPER /.test(qz.qs[0].from ?? '')) stop()
+  }
   // Each answer stays in the transcript as 回答 HEADER:ANSWER (options' labels in caps, your own words as typed) with
   // NOTE: when there is one; unanswered questions count as skipped.
   function finish() {
@@ -1444,7 +1559,8 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     questioning = undefined
     const answers = qz.answers.map(a => (a === null ? undefined : a))
     const talked = answers.some(a => a?.talk) // 協議 ends the form: the questions left open weren't skipped, so no line
-    for (const [j, a] of answers.entries()) {
+    if (answers.some(a => a?.cancel)) write(`${orangeDim('回答')} ${onError(' 中止 ')} ${styleText('dim', 'CANCELLED · nothing answered')}\n`)
+    else for (const [j, a] of answers.entries()) {
       if (!a && talked) continue
       // R-A: every outcome a badge: green 回答 answered, blue 協議 talk first, dim 省略 skipped.
       const head = clip((qz.qs[j].header || (qz.qs.length > 1 ? `Q${j + 1}` : 'ANSWER')).toUpperCase(), 12)
@@ -1463,18 +1579,26 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         questioning = { qs, i: 0, each: qs.map(() => ({ at: 0, typed: '', checked: new Set<number>(), note: '' })), noting: false, answers: qs.map(() => null), done }
         scroll = 0
         render()
-      }),
+      }, { kind: '質問', from: (qs[0]?.from ?? 'MAIN').toUpperCase(), text: qs[0]?.question.split('\n')[0] ?? '' }, qs[0]?.from === 'RIME'),
     )
   // One box at a time (2026-12-15, review): a request or question that comes while another is open (a background helper
   // and the main model, two helpers) waits its turn; before, it replaced the open one, whose caller then waited forever.
-  const boxes: (() => void)[] = []
-  const inTurn = (open: () => void) => (asking || questioning ? boxes.push(open) : open())
+  // And behind an open screen (2026-12-17, the user: "add it to a queue so if you open something, a request from ai won't
+  // change your box"): a / screen, the jobs panel or the exit box stays until you close it. own: Rime's own question from
+  // inside a screen (/mcp's + ADD SERVER), which opens over it as before.
+  // what: the waiting box for the W-B row above a screen (kind 提訴 or 質問, who asks, its first line).
+  type Waiting = { kind: '提訴' | '質問'; from: string; text: string }
+  const boxes: { open: () => void; what: Waiting }[] = []
+  const screenOpen = () => !!(picking || skilling || mcping || moding || jobbing || exiting || computing)
+  const inTurn = (open: () => void, what: Waiting, own = false) => (asking || questioning || (screenOpen() && !own) ? boxes.push({ open, what }) : open())
+  // The open screen, as the W-B row names it.
+  const screenName = () => (picking ? '/model' : skilling ? '/skills' : mcping ? '/mcp' : moding ? (moding.on ? '/settings' : '/permissions') : computing ? '/computer' : jobbing ? 'the jobs panel' : 'the exit box')
   // A box or screen closed: the next waiting box, or a message Rime itself held back while it was open (a helper's
   // answer, a job's end), sent now if the main model isn't working (review, 2026-12-15: it waited for the next turn).
   function next() {
-    const open = boxes.shift()
-    if (open) return open()
-    if (!busy && queue.length && !(asking || picking || skilling || mcping || moding || questioning || jobbing || exiting)) void submit(queue.splice(0).join('\n'), true)
+    const box = boxes.shift()
+    if (box) return box.open()
+    if (!busy && queue.length && !(asking || picking || skilling || mcping || moding || questioning || jobbing || exiting || computing)) void submit(queue.splice(0).join('\n'), true)
   }
   function pickDone(ok: boolean) {
     const p = picking!
@@ -1536,6 +1660,20 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     m.done(true)
     next()
   }
+  function computerDone() {
+    const c = computing!
+    computing = undefined
+    render()
+    c.done()
+    next()
+  }
+  // Resolves when closed (piped: at once, nobody to pick).
+  const pickComputer = (view: () => ComputerView, act: (key: string, what: 'toggle' | 'enter' | number) => string | undefined) =>
+    new Promise<boolean>(done => {
+      computing = { at: 0, view, act, done: () => done(true) }
+      scroll = 0
+      render()
+    })
   // Resolves when closed; act: what Space (toggle) and Enter (sign in, reconnect) do, returning the rows after.
   // cancel: stops a sign-in that waits for the browser (Esc, Ctrl+C).
   const pickMcp = (rows: McpRow[], act: McpAct, cancel?: () => void) =>
@@ -1576,7 +1714,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         asking = { name, detail, always, from: from.toUpperCase(), at: 0, why: '', done }
         scroll = 0
         render()
-      }),
+      }, { kind: '提訴', from: from.toUpperCase(), text: `${name.toUpperCase()} ${detail.split('\n')[0]}` }),
     )
 
   const checkClipboard = async () => {
@@ -1596,5 +1734,5 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const setHeader = (text: string) => ((header = text.replace(/\n$/, '').split('\n')), render()) // like write(): a final \n ends the last line
   // Shown by the next redraw (the timer redraws 10 times a second while responding). n: the live step's number.
   const setActivity = (a: Activity, n: number) => activity.set(a, n)
-  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickMode, pickToggles, danger: setDanger, choose, activity: setActivity, take, send }
+  return { write, recorder: (f: typeof record) => void (record = f), prefill, status: setStatus, corner: setCorner, header: setHeader, close, ask, pickModel, pickSkills, pickMcp, pickComputer, pickMode, pickToggles, danger: setDanger, choose, activity: setActivity, take, send }
 }
