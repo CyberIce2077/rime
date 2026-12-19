@@ -57,7 +57,7 @@ export function turnTokens(u: Usage) {
 // id: the turn's handle once saved (`open turn <id>`).
 // summary: one line written by the small model after the turn, sent for turns older than the last few.
 // meter: the sizes line under the reply (groups of KEY:VALUE pairs), saved so a resumed session shows it again.
-export type Turn = { user: string; tools: ToolCall[]; reply: string; tokens?: number; steps?: Step[]; usage?: Usage; meter?: [string, string][][]; id?: number; summary?: string }
+export type Turn = { user: string; tools: ToolCall[]; reply: string; final?: string; tokens?: number; steps?: Step[]; usage?: Usage; meter?: [string, string][][]; id?: number; summary?: string }
 // A past turn found relevant to the message (automatic retrieval), shown under "# Relevant history".
 export type Related = { id: number; date: string; title: string; user: string; reply: string }
 

@@ -210,6 +210,9 @@ test('summaries: the session\'s turns without one, newest first; saved and loade
   assert.match(todo[1].text, /^User: first\n\n\[tools: bash npm test\]\n\nAssistant \(final reply\): re: first$/)
   store.setSummary(b.id!, 'Answered the second question.')
   assert.deepEqual(store.unsummarized('s', 10).map(t => t.id), [a.id])
+  // a plan from an earlier step ("I'll remove it") isn't read as the ending: the last step's text is
+  store.saveTurn('f', '/p', { ...turn('fix'), reply: "The old code is still there. I'll remove it.\n\nRemoved the old code.", final: 'Removed the old code.' })
+  assert.match(store.unsummarized('f', 1)[0].text, /Assistant \(final reply\): Removed the old code\.$/)
   assert.equal(store.load('/p', 's')?.turns[1].summary, 'Answered the second question.')
 })
 

@@ -673,7 +673,8 @@ async function handle(line: string, images: Image[] = [], auto = false) {
   const why = r.handover && (go ? `continuing in a new turn (${handovers + 1} of ${MAX_HANDOVERS})` : setting('auto.continue') ? `${MAX_HANDOVERS} handovers in a row; send a message to continue` : 'auto continue is off (/settings); send a message to continue')
   const note = r.error ? `(${r.error.replace(/\.$/, '')}: the turn stopped here.)` : r.handover ? `(${r.handover}: the turn stopped here; ${why}.)` : ''
   const reply = [r.reply, note].filter(Boolean).join('\n\n') || '(no reply)'
-  const turn: Turn = { user: line, tools: r.tools, reply, tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
+  const final = [r.final, note].filter(Boolean).join('\n\n')
+  const turn: Turn = { user: line, tools: r.tools, reply, ...(final && final !== reply && { final }), tokens: r.usage && r.usage.added + tokens(line), steps, ...(usage && { usage }) }
   turns.push(turn)
   turn.meter = meter()
   store.saveTurn(id, project, turn, branch)
@@ -719,7 +720,7 @@ onTaskChange(e => {
   const answer = e.answer.split(RAW)[0].trim()
   if (e.kind === 'failed') line('監視', 'FAILED', [time], clip(answer.split('\n')[0], 60))
   else line('監視', 'ENDED', [time, ['TOKENS', kn(e.tokens)]])
-  ui.send(`(From Rime, not the user) Background helper ${e.id} (${e.who}) ${e.kind}: ${clip(e.title, 120)}. Its answer:\n\n${answer.length > 4000 ? answer.slice(0, 4000) + '\n[answer cut: open helper ' + e.id + ' for all of it]' : answer}\n\nCarry on with it or report it to the user.`)
+  ui.send(`(From Rime, not the user) Background helper ${e.id} (${e.who}) ${e.kind}: ${clip(e.title, 120)}. Its answer:\n\n${answer.length > 4000 ? answer.slice(0, 4000) + '\n[answer cut: open helper ' + e.id + ' for all of it]' : answer}${e.answer.includes(RAW) ? `\n[full output: open helper ${e.id}]` : ''}\n\nCarry on with it or report it to the user.`)
 })
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
 // chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.

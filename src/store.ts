@@ -71,7 +71,7 @@ export function openStore(file: string) {
   const setSetting = (key: string, value: string) => void db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value)
   // Added for the resume picker (name, branch: 0.0.5; episode: 0.0.11) and for real token counts (turns.tokens:
   // what the turn added to the context, from the backend); ALTER for databases made before (fails harmlessly once done).
-  for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT', 'turns ADD COLUMN usage TEXT', 'turns ADD COLUMN summary TEXT', 'turns ADD COLUMN meter TEXT']) {
+  for (const column of ['sessions ADD COLUMN name TEXT', 'sessions ADD COLUMN branch TEXT', 'sessions ADD COLUMN episode INTEGER', 'turns ADD COLUMN tokens INTEGER', 'turns ADD COLUMN steps TEXT', 'turns ADD COLUMN usage TEXT', 'turns ADD COLUMN summary TEXT', 'turns ADD COLUMN meter TEXT', 'turns ADD COLUMN final TEXT']) {
     try {
       db.exec(`ALTER TABLE ${column}`)
     } catch {}
@@ -128,8 +128,8 @@ export function openStore(file: string) {
       ensureSession(sessionId, project, branch, now)
       const n = (db.prepare('SELECT count(*) AS c FROM turns WHERE session_id = ?').get(sessionId) as { c: number }).c + 1
       const turnId = db
-        .prepare('INSERT INTO turns (session_id, n, user, reply, created_at, tokens, steps, usage, meter) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(sessionId, n, turn.user, turn.reply, now, turn.tokens ?? null, turn.steps?.length ? JSON.stringify(turn.steps) : null, turn.usage ? JSON.stringify(turn.usage) : null, turn.meter ? JSON.stringify(turn.meter) : null).lastInsertRowid
+        .prepare('INSERT INTO turns (session_id, n, user, reply, final, created_at, tokens, steps, usage, meter) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(sessionId, n, turn.user, turn.reply, turn.final ?? null, now, turn.tokens ?? null, turn.steps?.length ? JSON.stringify(turn.steps) : null, turn.usage ? JSON.stringify(turn.usage) : null, turn.meter ? JSON.stringify(turn.meter) : null).lastInsertRowid
       const call = db.prepare('INSERT INTO tool_calls (turn_id, name, input, output) VALUES (?, ?, ?, ?)')
       const ids = turn.tools.map(t => Number(call.run(turnId, t.name, t.input, t.output).lastInsertRowid))
       // Thinking summaries are searchable too (recall can find what the main model was weighing).
@@ -218,11 +218,11 @@ export function openStore(file: string) {
   // One-line turn summaries (the small model, in the background): the session's turns without one, newest
   // first, as the text to summarize (message, the tools it ran, the end of the reply).
   function unsummarized(sessionId: string, limit: number) {
-    const turns = db.prepare('SELECT id, user, reply, steps FROM turns WHERE session_id = ? AND summary IS NULL ORDER BY n DESC LIMIT ?').all(sessionId, limit) as { id: number; user: string; reply: string; steps: string | null }[]
+    const turns = db.prepare('SELECT id, user, reply, final, steps FROM turns WHERE session_id = ? AND summary IS NULL ORDER BY n DESC LIMIT ?').all(sessionId, limit) as { id: number; user: string; reply: string; final: string | null; steps: string | null }[]
     const calls = db.prepare('SELECT name, input FROM tool_calls WHERE turn_id = ? ORDER BY id')
     return turns.map(t => {
       const tools = (calls.all(t.id) as { name: string; input: string }[]).map(c => `${c.name} ${c.input.split('\n')[0].slice(0, 80)}`)
-      return { id: t.id, text: `User: ${[t.user, ...during(t.steps ? JSON.parse(t.steps) : [])].join('\n').slice(0, 1500)}\n\n[tools: ${tools.join('; ') || 'none'}]\n\nAssistant (final reply): ${t.reply.slice(-2500)}` }
+      return { id: t.id, text: `User: ${[t.user, ...during(t.steps ? JSON.parse(t.steps) : [])].join('\n').slice(0, 1500)}\n\n[tools: ${tools.join('; ') || 'none'}]\n\nAssistant (final reply): ${(t.final || t.reply).slice(-2500)}` }
     })
   }
   const setSummary = (turnId: number, summary: string) => void db.prepare('UPDATE turns SET summary = ? WHERE id = ?').run(summary, turnId)

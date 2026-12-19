@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyEdits, askUser, grep, inside, parsePicks, readImage, readView, replace, usedSince } from './claude.ts'
+import { applyEdits, askUser, failedAnswer, grep, inside, parsePicks, readImage, readView, replace, usedSince } from './claude.ts'
 import { execFileSync } from 'node:child_process'
 import { looksRead } from './mcp.ts'
 
@@ -97,4 +97,11 @@ test('a wrong option or argument prints an error and opens nothing, like Claude 
   assert.equal(rime('--resumme'), "error: unknown option '--resumme'\n(Did you mean --resume?)\n")
   assert.equal(rime('--foo'), "error: unknown option '--foo'\n")
   assert.match(rime('--resume', 'abc', 'extra'), /^error: unexpected argument 'extra'/)
+})
+
+test('a helper out of steps hands back its last notes and points to its full output', () => {
+  const a = failedAnswer('error_max_turns', 'Checked 12 models on VRoid Hub; Unnamed Character 4 allows use.')
+  assert.match(a, /^helper failed: it used all its steps/) // still read as failed (tasks.ts, main.ts)
+  assert.match(a, /Its last notes: Checked 12 models.*full output/)
+  assert.equal(failedAnswer('error_during_execution', 'x'), 'helper failed: error_during_execution')
 })

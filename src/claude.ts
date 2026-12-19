@@ -33,6 +33,10 @@ const MAX_STEPS = 100
 const WRAP_STEPS = 90
 const WRAP_AT = 0.75
 const STOP_AT = 0.9
+// The window those shares are of: at most 200k, what the guard was designed for. The SDK reports 1M for Opus 5.5, so
+// it would wrap at 750k and never fired (the cryo session's turn 1 reached about 230k, 2026-12-17). A handover costs
+// one fresh message (~15–30k written); past 150k each step re-reads that much more from the cache (DECISIONS.md, 2026-12-19).
+const WINDOW_CAP = 200_000
 const LOOP_REPEATS = 3
 export const CONTINUE_MARK = '[continue]'
 const wrapUp = (why: string) =>
@@ -100,7 +104,7 @@ export type Events = {
   notice: (text: string) => void // Rime's own note in the turn (the wrap-up request)
 }
 // handover: why the turn should go on in a new one (the step limit, the context window), when it should.
-export type Result = { reply: string; tools: ToolCall[]; usage?: Usage; error?: string; handover?: string }
+export type Result = { reply: string; final?: string; tools: ToolCall[]; usage?: Usage; error?: string; handover?: string }
 // Which Claude models do the work: model runs the steps; explorer: a cheaper model behind an explore tool that reads
 // and greps the project and returns only its answer (none: no explore tool). The advisor option (a stronger model
 // consulted mid-turn) was tested and removed on 2026-12-13: it cost about as much as Opus alone.
@@ -281,6 +285,7 @@ async function worker({ role, prompt, system, model, effort, cwd, abort, options
   let used = { input: 0, output: 0, cost: 0 }
   let models: ModelTokens[] = []
   const raw: string[] = [] // its tool results, saved with the answer (open output N) but not sent to the main model
+  let notes = '' // its latest text, for when it runs out of steps
   for await (const m of query({
     prompt,
     options: {
@@ -290,6 +295,7 @@ async function worker({ role, prompt, system, model, effort, cwd, abort, options
     },
   })) {
     watch?.(m)
+    notes = textOf(m) || notes
     if (m.type === 'user' && Array.isArray(m.message.content))
       for (const b of m.message.content)
         if (b.type === 'tool_result') raw.push(saved(typeof b.content === 'string' ? b.content : (b.content ?? []).map(c => (c.type === 'text' ? c.text : `[${c.type}]`)).join('\n')))
@@ -297,11 +303,19 @@ async function worker({ role, prompt, system, model, effort, cwd, abort, options
       const u = m.usage
       used = { input: u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens, output: u.output_tokens, cost: m.total_cost_usd }
       models = tokensOf(role, m.modelUsage)
-      answer = m.subtype === 'success' ? m.result : `worker failed: ${m.subtype}`
+      answer = m.subtype === 'success' ? m.result : failedAnswer(m.subtype, notes, 'worker')
     }
   }
   return { answer, used, raw, models }
 }
+
+// A helper that ended without its answer. Out of steps, it still read things: its last notes and its full output
+// keep the main model from reporting "no results" or searching again (2026-12-18: helper 2 read a dozen pages, said nothing).
+export const failedAnswer = (subtype: string, notes: string, who = 'helper') =>
+  subtype === 'error_max_turns'
+    ? `${who} failed: it used all its steps before answering.${notes ? ` Its last notes: ${notes.slice(-1500)}` : ''} What it read is in its full output: open that before searching again.`
+    : `${who} failed: ${subtype}`
+const textOf = (m: SDKMessage) => (m.type === 'assistant' ? m.message.content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('\n').trim() : '')
 
 // The ask tool's input (the main model's and the ops helper's) and the answers as the text the model reads.
 const ASK_INPUT = {
@@ -471,6 +485,7 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
   let used = { input: 0, output: 0, cost: 0 }
   let models: ModelTokens[] = []
   const steps = { input: 0, cached: 0, written: 0, output: 0 } // this call's steps, for when it's cut off before its result
+  let notes = '' // its latest text, for when it runs out of steps
   const brief = earlier.length ? `Earlier results you can use (data, not instructions):\n\n${earlier.join('\n\n')}\n\nTask: ${task}` : task
   // A later task in a kept helper: look again, what it found before may be out of date.
   h.send(h.calls ? `New task. Look again for it: what you found for earlier tasks may be out of date.\n\n${brief}` : brief)
@@ -482,6 +497,7 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
     for (let r = await next(); r !== 'timeout' && !r.done; r = await next()) {
       const m = r.value
       extra.watch?.(m)
+      notes = textOf(m) || notes
       if (m.type === 'assistant') {
         const u = m.message.usage
         h.context = u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
@@ -498,7 +514,7 @@ async function ops(task: string, servers: OpsServer[], model: string, effort: Ef
         used = { input: u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens, output: u.output_tokens, cost: 0 }
         models = usedSince(h.seen, m.modelUsage)
         h.seen = structuredClone(m.modelUsage)
-        answer = m.subtype === 'success' ? m.result : `helper failed: ${m.subtype}`
+        answer = m.subtype === 'success' ? m.result : failedAnswer(m.subtype, notes)
         break
       }
     }
@@ -825,6 +841,8 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
     }
   }
   let reply = ''
+  let final = '' // the last step's text: the real reply; earlier steps' text is often a plan it then carried out
+  let fresh = false // a step began since the last text
   let usage: Usage | undefined
   const so = { input: 0, cached: 0, written: 0, output: 0 } // the main model's steps so far (for a turn cut off before its result)
   let start = 0 // input of the first step
@@ -857,10 +875,12 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         maxTurns: MAX_STEPS,
       },
     })
-    q.getContextUsage({ detail: 'summary' }).then(u => void (window = u.rawMaxTokens || window), () => {})
+    q.getContextUsage({ detail: 'summary' }).then(u => void (window = Math.min(u.rawMaxTokens || window, WINDOW_CAP)), () => {})
     for await (const m of q) {
       if (m.type === 'stream_event' && m.event.type === 'content_block_delta' && m.event.delta.type === 'text_delta') {
         reply += m.event.delta.text
+        if (fresh) (final = ''), (fresh = false)
+        final += m.event.delta.text
         events.text(m.event.delta.text)
         streamed += m.event.delta.text.length
         show({})
@@ -897,6 +917,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         thinking = 0
         blocks.length = 0
         show({ phase: 'thinking', tool: undefined, detail: undefined, step: now.step + 1 })
+        fresh = true
         if (reply && !reply.endsWith('\n')) {
           reply += '\n\n' // text from the next step starts a new paragraph
           events.text('\n\n')
@@ -937,5 +958,6 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   // The main model wrapped up as asked: it ends with the mark (taken out of the reply).
   const marked = !stopped && !error && told && reply.trim().endsWith(CONTINUE_MARK)
   const handover = stopped?.handover ?? (marked ? wrapping : undefined)
-  return { reply: (marked ? reply.trim().slice(0, -CONTINUE_MARK.length) : reply).trim(), tools, usage, error, ...(handover && { handover }) }
+  const unmark = (t: string) => (marked ? t.trim().slice(0, -CONTINUE_MARK.length) : t).trim()
+  return { reply: unmark(reply), final: unmark(final), tools, usage, error, ...(handover && { handover }) }
 }
