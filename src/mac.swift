@@ -1,5 +1,5 @@
-// Rime's hands on macOS apps: reads and drives an app's UI through the accessibility API and takes window
-// screenshots. mac.ts builds it into ~/.rime/bin/rime-mac. Every command prints one JSON object; errors print
+// Ryosanki's hands on macOS apps: reads and drives an app's UI through the accessibility API and takes window
+// screenshots. mac.ts builds it into ~/.ryosanki/bin/ryosanki-mac. Every command prints one JSON object; errors print
 // {"error": …} and exit 1. Never asks for a permission: `check` only reads whether they're granted.
 // Elements are found by id (w0.3.1: window 0, child 3, child 1; m0 is an open menu, s the menu bar extra) or by
 // title, description, value or identifier. press, right-click, menu and wait first wait until the element exists and
@@ -229,7 +229,7 @@ let target = findApp(arg(1, "app"))
 let app = AXUIElementCreateApplication(target.processIdentifier)
 
 if cmd == "screenshot" {
-  guard CGPreflightScreenCaptureAccess() else { fail("Screen Recording isn't granted to the app running Rime (System Settings > Privacy & Security > Screen & System Audio Recording)") }
+  guard CGPreflightScreenCaptureAccess() else { fail("Screen Recording isn't granted to the app running Ryosanki (System Settings > Privacy & Security > Screen & System Audio Recording)") }
   guard let outFile else { fail("missing --out <file.png>") }
   _ = NSApplication.shared // ScreenCaptureKit needs the window server connection set up
   let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -253,7 +253,7 @@ if cmd == "screenshot" {
   out(["path": url.path, "width": img.width, "height": img.height, "window": w.title ?? ""])
 }
 
-guard AXIsProcessTrusted() else { fail("Accessibility isn't granted to the app running Rime (System Settings > Privacy & Security > Accessibility)") }
+guard AXIsProcessTrusted() else { fail("Accessibility isn't granted to the app running Ryosanki (System Settings > Privacy & Security > Accessibility)") }
 AXUIElementSetMessagingTimeout(app, 3)
 
 switch cmd {

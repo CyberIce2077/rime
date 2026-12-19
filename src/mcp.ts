@@ -1,14 +1,15 @@
-// Rime's own MCP (user, 2026-12-14: "rime is the owner", Claude is one backend among others): its config, its client,
+// Ryosanki's own MCP (user, 2026-12-14: "ryosanki is the owner", Claude is one backend among others): its config, its client,
 // its sign-in. Provider-independent; the hand-off to a model backend's helper lives in that backend's file.
-//   ~/.rime/mcp.json:            { "mcpServers": { name: config }, "projects": { "<folder>": { "mcpServers": {...} } } }
-//   <project>/.rime/mcp.json:    { "mcpServers": {...} }   (wins by name; then the folder's entry in ~/.rime/mcp.json)
+//   ~/.ryosanki/mcp.json:            { "mcpServers": { name: config }, "projects": { "<folder>": { "mcpServers": {...} } } }
+//   <project>/.ryosanki/mcp.json:    { "mcpServers": {...} }   (wins by name; then the folder's entry in ~/.ryosanki/mcp.json)
 // config is Claude Code's shape: { command, args, env } (stdio) or { type: "http" | "sse", url, headers }. On first
-// run ~/.rime/mcp.json is imported once from Claude Code's ~/.claude.json; from then on Rime reads only its own.
+// run ~/.ryosanki/mcp.json is imported once from Claude Code's ~/.claude.json; from then on Ryosanki reads only its own.
 import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { HOME, PROJECT_DIR } from './home.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
@@ -21,12 +22,11 @@ import type { Answer, Question } from './context.ts'
 export type ServerConfig = { type?: 'stdio' | 'http' | 'sse'; command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string> }
 type McpFile = { mcpServers?: Record<string, ServerConfig>; projects?: Record<string, { mcpServers?: Record<string, ServerConfig> }> }
 export type Status = 'connected' | 'needs-auth' | 'failed' | 'off'
-// A server Rime connects to itself. reads: tools that run without approval (readOnlyHint, or the name says so).
+// A server Ryosanki connects to itself. reads: tools that run without approval (readOnlyHint, or the name says so).
 export type Conn = { name: string; source: 'USER' | 'PROJECT'; config: ServerConfig; status: Status; error?: string; tools: Tool[]; reads: string[]; client?: Client }
 
-const RIME = join(homedir(), '.rime')
-export const USER_FILE = join(RIME, 'mcp.json')
-const AUTH_FILE = join(RIME, 'mcp-auth.json')
+export const USER_FILE = join(HOME, 'mcp.json')
+const AUTH_FILE = join(HOME, 'mcp-auth.json')
 const CALLBACK_PORT = 33418 // the OAuth redirect: http://127.0.0.1:33418/callback, registered with each server
 const TIMEOUT = 15_000
 
@@ -45,7 +45,7 @@ const writePrivate = (path: string, data: unknown) => {
   chmodSync(path, 0o600)
 }
 
-// Once, when ~/.rime/mcp.json doesn't exist yet: Claude Code's servers (global and per folder). Returns how many.
+// Once, when ~/.ryosanki/mcp.json doesn't exist yet: Claude Code's servers (global and per folder). Returns how many.
 export function importClaude(from = join(homedir(), '.claude.json'), to = USER_FILE) {
   if (existsSync(to) || !existsSync(from)) return 0
   const claude = readJson<McpFile>(from, {})
@@ -55,7 +55,7 @@ export function importClaude(from = join(homedir(), '.claude.json'), to = USER_F
 }
 
 // The servers for a folder: the user's, then the folder's entry in the user file, then the project's file (wins).
-export function configs(cwd: string, user = USER_FILE, project = join(cwd, '.rime', 'mcp.json')) {
+export function configs(cwd: string, user = USER_FILE, project = join(cwd, PROJECT_DIR, 'mcp.json')) {
   const u = readJson<McpFile>(user, {})
   const out = new Map<string, { source: Conn['source']; config: ServerConfig }>()
   for (const [n, c] of Object.entries(u.mcpServers ?? {})) out.set(n, { source: 'USER', config: c })
@@ -74,8 +74,8 @@ export function looksRead(tool: string) {
   return words.some(w => READ_WORDS.has(w)) && !words.some(w => WRITE_WORDS.has(w))
 }
 
-// OAuth for remote servers (Linear, Sentry…): Rime registers itself, the user signs in once in the browser, tokens
-// are kept in ~/.rime/mcp-auth.json (refreshed by the SDK). Connecting never opens a browser: only signIn() does.
+// OAuth for remote servers (Linear, Sentry…): Ryosanki registers itself, the user signs in once in the browser, tokens
+// are kept in ~/.ryosanki/mcp-auth.json (refreshed by the SDK). Connecting never opens a browser: only signIn() does.
 type Saved = { client?: OAuthClientInformationMixed; tokens?: OAuthTokens; verifier?: string }
 class Auth implements OAuthClientProvider {
   opened?: URL // where to send the user, when a sign-in is needed
@@ -87,7 +87,7 @@ class Auth implements OAuthClientProvider {
     return `http://127.0.0.1:${CALLBACK_PORT}/callback`
   }
   get clientMetadata() {
-    return { client_name: 'Rime', redirect_uris: [this.redirectUrl], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' }
+    return { client_name: 'Ryosanki', redirect_uris: [this.redirectUrl], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' }
   }
   private get saved(): Saved {
     return readJson<Record<string, Saved>>(AUTH_FILE, {})[this.server] ?? {}
@@ -115,13 +115,13 @@ class Auth implements OAuthClientProvider {
   }
 }
 
-// Playwright MCP defaults Rime sets when the config doesn't (2026-12-14): --output-dir ~/.rime/playwright (it wrote page
+// Playwright MCP defaults Ryosanki sets when the config doesn't (2026-12-14): --output-dir ~/.ryosanki/playwright (it wrote page
 // snapshots to .playwright-mcp/ in the user's project); --snapshot-mode none (every navigation and click attached a
 // full page snapshot: Teams was two of 67k and 73k characters in one turn, 77k helper tokens; the helper takes one
 // when it needs it, see skills/browser-reading).
 const withDefaults = (args: string[]) => {
   if (!args.some(a => a.includes('@playwright/mcp'))) return args
-  const add = [...(args.includes('--output-dir') ? [] : ['--output-dir', join(RIME, 'playwright')]), ...(args.includes('--snapshot-mode') ? [] : ['--snapshot-mode', 'none'])]
+  const add = [...(args.includes('--output-dir') ? [] : ['--output-dir', join(HOME, 'playwright')]), ...(args.includes('--snapshot-mode') ? [] : ['--snapshot-mode', 'none'])]
   return [...args, ...add]
 }
 const transport = (c: ServerConfig, auth: Auth) =>
@@ -133,9 +133,9 @@ const transport = (c: ServerConfig, auth: Auth) =>
 
 const within = <T>(p: Promise<T>, ms = TIMEOUT) => Promise.race([p, new Promise<never>((_, no) => setTimeout(() => no(new Error(`no answer in ${ms / 1000} s`)), ms).unref())])
 
-// A server asking the user mid-task (MCP elicitation, 2026-12-14, picked: in the 質問 box). Rime announces form
+// A server asking the user mid-task (MCP elicitation, 2026-12-14, picked: in the 質問 box). Ryosanki announces form
 // elicitation; each field becomes a question (a choice: its options; yes/no: two; text or a number: your own answer),
-// the box titled with the server's name. setAsker: how Rime shows them (the UI's 質問 box); until then: declined.
+// the box titled with the server's name. setAsker: how Ryosanki shows them (the UI's 質問 box); until then: declined.
 type Field = { type?: string; title?: string; description?: string; enum?: string[]; enumNames?: string[]; oneOf?: { const: string; title?: string }[]; items?: { enum?: string[]; anyOf?: { const: string; title?: string }[] }; default?: unknown }
 type Form = { message: string; requestedSchema: { properties: Record<string, Field>; required?: string[] } }
 let asker: ((qs: Question[]) => Promise<(Answer | undefined)[]>) | undefined
@@ -197,7 +197,7 @@ export function formResult(form: Form, answers: (Answer | undefined)[]): ElicitR
 // Connects and lists the tools; never throws (a failure is a status).
 export async function connect(name: string, source: Conn['source'], config: ServerConfig): Promise<Conn> {
   const auth = new Auth(name)
-  const client = new Client({ name: 'rime', version: '1' }, { capabilities: { elicitation: { form: {} } } })
+  const client = new Client({ name: 'ryosanki', version: '1' }, { capabilities: { elicitation: { form: {} } } })
   client.setRequestHandler(ElicitRequestSchema, async req => {
     const p = req.params as Partial<Form> & { mode?: string }
     if (p.mode === 'url' || !p.requestedSchema || !asker) return { action: 'decline' } // a sign-in link: not supported yet
@@ -220,16 +220,16 @@ export async function connect(name: string, source: Conn['source'], config: Serv
 export const connectAll = (cwd: string, off: string[] = []): Promise<Conn[]> =>
   Promise.all([...configs(cwd)].map(([name, { source, config }]) => (off.includes(name) ? { name, source, config, status: 'off' as const, tools: [], reads: [] } : connect(name, source, config))))
 
-// Sign in to a remote server: open the browser on its sign-in page, wait for the redirect back to Rime (3 minutes at
+// Sign in to a remote server: open the browser on its sign-in page, wait for the redirect back to Ryosanki (3 minutes at
 // most), keep the tokens, then connect.
 const browser = (url: string) => void spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { stdio: 'ignore', detached: true }).unref()
 // open: how the sign-in page is shown (the browser; a test passes its own).
-// signal: Esc in /mcp cancels the wait for the browser (2026-12-16: Rime sat on it for 3 minutes with no way out).
+// signal: Esc in /mcp cancels the wait for the browser (2026-12-16: Ryosanki sat on it for 3 minutes with no way out).
 export async function signIn(name: string, source: Conn['source'], config: ServerConfig, open = browser, signal?: AbortSignal): Promise<Conn> {
   if (!config.url) return connect(name, source, config)
   const auth = new Auth(name)
   const t = transport(config, auth) as StreamableHTTPClientTransport
-  const probe = new Client({ name: 'rime', version: '1' })
+  const probe = new Client({ name: 'ryosanki', version: '1' })
   try {
     await within(probe.connect(t)) // already signed in: nothing to do
     void probe.close().catch(() => {})
@@ -246,13 +246,13 @@ export async function signIn(name: string, source: Conn['source'], config: Serve
 
 // The page the browser shows after the redirect (asked 2026-12-14: a bare line of text looked like nothing happened;
 // then "some evangelion design from the design md"): the MAGI look of docs/DESIGN.md on the terminal's black: hazard
-// stripes, the EVA-02 red 霧氷 chip with green eyes, kanji between thin green rules, a filled state badge (green 承認 /
+// stripes, the EVA-02 red 量産機 chip with green eyes, kanji between thin green rules, a filled state badge (green 承認 /
 // red 否決, black bold text), KEY:VALUE telemetry, a letter-spaced footer.
 const esc = (s: string) => s.replace(/[<>&"]/g, c => `&#${c.charCodeAt(0)};`)
 export function signedPage(server: string, ok: boolean, error = '') {
   const [kanji, word, fill] = ok ? ['承認', 'APPROVED', '#5BE08A'] : ['否決', 'DENIED', '#E8302A']
   const rows: [string, string][] = [['SERVER', server.toUpperCase()], ['AUTH', ok ? 'OAUTH' : 'NOT SAVED'], ['STATUS', ok ? 'CONNECTED' : esc(error.toUpperCase() || 'NO CODE')]]
-  return `<!doctype html><meta charset="utf-8"><title>Rime · ${ok ? 'signed in' : 'sign-in failed'}: ${esc(server)}</title>
+  return `<!doctype html><meta charset="utf-8"><title>Ryosanki · ${ok ? 'signed in' : 'sign-in failed'}: ${esc(server)}</title>
 <style>
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #000; color: #ddd; font: 15px/1.5 ui-monospace, Menlo, monospace }
   body::after { content: ''; position: fixed; inset: 0; pointer-events: none; background: repeating-linear-gradient(#0000 0 2px, #0003 2px 3px) } /* scanlines */
@@ -271,16 +271,16 @@ export function signedPage(server: string, ok: boolean, error = '') {
   .msg { color: #bbb } .foot { margin-top: 22px; color: #583916; letter-spacing: .35em; font-size: 12px }
 </style>
 <div class="panel"><div class="hazard"></div><div class="in">
-  <div class="head"><span class="chip"><i>▪</i>霧氷<i>▪</i></span><span class="name">RIME</span></div>
+  <div class="head"><span class="chip"><i>▪</i>量産機<i>▪</i></span><span class="name">RYOSANKI</span></div>
   <div class="rule">決議 RESOLUTION</div>
   <div class="badge">${kanji} ${word}</div>
   <div class="tele">${rows.map(([k, v]) => `<span><b>${k}:</b>${v}</span>`).join('')}</div>
-  <div class="msg">${ok ? 'You can close this tab: Rime is back in front, the server already connected.' : 'Go back to Rime and press Enter on the server to try again.'}</div>
-  <div class="foot">RIME // MCP AUTHENTICATION</div>
+  <div class="msg">${ok ? 'You can close this tab: Ryosanki is back in front, the server already connected.' : 'Go back to Ryosanki and press Enter on the server to try again.'}</div>
+  <div class="foot">RYOSANKI // MCP AUTHENTICATION</div>
 </div><div class="hazard"></div></div>
 ${ok ? '<script>setTimeout(() => window.close(), 4000)</script>' : ''}`
 }
-// After the redirect, bring the terminal Rime runs in back to the front (macOS; `open -a` needs no permission), so the
+// After the redirect, bring the terminal Ryosanki runs in back to the front (macOS; `open -a` needs no permission), so the
 // user lands where the server just turned CONNECTED. ponytail: known terminals only; add more names when asked.
 const TERMINALS: Record<string, string> = { Apple_Terminal: 'Terminal', 'iTerm.app': 'iTerm', vscode: 'Visual Studio Code', WezTerm: 'WezTerm', ghostty: 'Ghostty', WarpTerminal: 'Warp' }
 const back = () => {
@@ -311,7 +311,7 @@ const callback = (name: string, page: URL, redirect: string, open: (url: string)
     server.listen(CALLBACK_PORT, '127.0.0.1', () => open(page.href))
   })
 
-// The Playwright extension's token (2026-12-14: without it, Chrome shows the extension's connect page for every new Rime
+// The Playwright extension's token (2026-12-14: without it, Chrome shows the extension's connect page for every new Ryosanki
 // session). needsToken: a Playwright server in extension mode with no token yet; /mcp → Enter saves it from the clipboard.
 export const TOKEN_ENV = 'PLAYWRIGHT_MCP_EXTENSION_TOKEN'
 export const needsToken = (c: ServerConfig) => !!c.args?.includes('--extension') && !!c.args.some(a => a.includes('@playwright/mcp')) && !c.env?.[TOKEN_ENV]
@@ -325,7 +325,7 @@ export function parseToken(text: string) {
 }
 
 // Sets an env value on a server in the file its config came from (same precedence as configs()).
-export function setEnv(name: string, cwd: string, key: string, value: string, user = USER_FILE, project = join(cwd, '.rime', 'mcp.json')) {
+export function setEnv(name: string, cwd: string, key: string, value: string, user = USER_FILE, project = join(cwd, PROJECT_DIR, 'mcp.json')) {
   for (const [file, pick] of [
     [project, (j: McpFile) => j.mcpServers?.[name]],
     [user, (j: McpFile) => j.projects?.[cwd]?.mcpServers?.[name]],
@@ -424,7 +424,7 @@ function shellWords(line: string) {
   return [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(m => m[1] ?? m[2] ?? m[3])
 }
 
-// Saves a server in ~/.rime/mcp.json: for all projects, or this folder's entry. Refuses a name already there.
+// Saves a server in ~/.ryosanki/mcp.json: for all projects, or this folder's entry. Refuses a name already there.
 export function addServer(name: string, config: ServerConfig, scope: 'all' | 'project', cwd: string, user = USER_FILE) {
   const j = readJson<McpFile>(user, {})
   const at = scope === 'all' ? (j.mcpServers ??= {}) : (((j.projects ??= {})[cwd] ??= {}).mcpServers ??= {})

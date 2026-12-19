@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// Rime: a model backend (today Claude through the Agent SDK, the user's own login) behind a Claude Code-style terminal UI, with sessions in SQLite
+// Ryosanki: a model backend (today Claude through the Agent SDK, the user's own login) behind a Claude Code-style terminal UI, with sessions in SQLite
 // and hybrid search (keywords + embeddings) over them. Each call sends system + project memory + task
 // state + last turns with capped tool output, never the full history.
-// Usage: rime                  start a new session
-//        rime --resume [id]    resume a session (pick one if no id)
+// Usage: ryosanki                  start a new session
+//        ryosanki --resume [id]    resume a session (pick one if no id)
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { styleText } from 'node:util'
+import { HOME, moveOld } from './home.ts'
 import { claudeTurn, EFFORTS, fromConn, MODELS, pickRelevant, ROLES, summarize, type Effort, type ModelName, type Role, type Usage } from './claude.ts'
 import { assemble, calibrate, cap, historyTokens, RAW, type ModelTokens, KEEP_TURNS, message, OLD_LINES, relatedText, relatedTokens, SUMMARY_TURNS, tokens, type Image, type Step, type ToolCall, type Turn } from './context.ts'
 import { download, embed, hasModel, MODEL } from './embed.ts'
@@ -22,21 +23,22 @@ import { addServer, clipboard, configs, connect, connectAll, importClaude, parse
 import { GATE, hitLine, openStore } from './store.ts'
 import { ADD, alert, computerKanji, green, kn, mcpMark, type ComputerRow, redrawStats, runtime, stats, bar, blue, clip, echo, eva02, eye, headline, kanjiFor, onRed, orange, orangeDim, red, renderMarkdown, startUI, stepRow, telemetry, type Command } from './ui.ts'
 
-// A project is the folder Rime starts in, like Claude Code. Everything (sessions, project memory, task
-// state) lives in one database, ~/.rime/rime.db, so search works across sessions and projects and nothing
+// A project is the folder Ryosanki starts in, like Claude Code. Everything (sessions, project memory, task
+// state) lives in one database, ~/.ryosanki/ryosanki.db, so search works across sessions and projects and nothing
 // lands inside the project's repo.
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version as string // was a constant that stayed 0.0.12 in the 0.0.13 release
 const project = process.cwd()
 const home = homedir()
 const folder = project === home || project.startsWith(home + '/') ? '~' + project.slice(home.length) : project // as shown
-const store = openStore(join(homedir(), '.rime', 'rime.db'))
-// MCP (Rime owns it, 2026-12-14; nothing from the Claude account: Claude is only the model API): Rime's own servers
-// (~/.rime/mcp.json, imported once from Claude Code's), connected by Rime in the background while the user types.
+moveOld() // once: ~/.rime from before the rename to Ryosanki (2026-12-19)
+const store = openStore(join(HOME, 'ryosanki.db'))
+// MCP (Ryosanki owns it, 2026-12-14; nothing from the Claude account: Claude is only the model API): Ryosanki's own servers
+// (~/.ryosanki/mcp.json, imported once from Claude Code's), connected by Ryosanki in the background while the user types.
 const imported = importClaude()
 const mcpOff = () => JSON.parse(store.getSetting('mcp.off') ?? '[]') as string[]
 let conns = connectAll(project, mcpOff())
 // What the ops helpers get this turn: the connected servers.
-// The config files can change while Rime runs (2026-12-16: the main model added a server to ~/.rime/mcp.json and /mcp
+// The config files can change while Ryosanki runs (2026-12-16: the main model added a server to ~/.ryosanki/mcp.json and /mcp
 // never showed it): before each message and when /mcp opens, new servers are connected, removed ones closed, changed
 // ones connected again; the rest keep their connection.
 async function syncServers() {
@@ -65,7 +67,7 @@ const lines = (t: ToolCall) => Number((t.name === 'write' && t.output.match(/^wr
 const imageOf = (t: ToolCall): [string, string][] | undefined => (m => m ? [['IMAGE', `${m[1] ?? '?'}${m[2] ? `→${m[2]}` : ''}`], ['KB', m[3]]] : undefined)(t.name === 'read' || t.name === 'computer' ? /^image(?: (\S+?)(?:, sent as (\S+))?)?, (\d+) KB/.exec(t.output) : null)
 const toolLine = (t: ToolCall, seen = cap(t.output, OLD_LINES, OLD_LINES)) => `${dim('⏺')} ${orange(t.name.toUpperCase())} ${dim(t.input.split('\n')[0])}  ${telemetry(imageOf(t) ?? [['LINES', lines(t)], ['MODEL_SEES', count(seen)]])}\n`
 // Saved steps come back as the rows they were (turns from before steps were saved show their tool lines).
-// The main model's steps count from 1 (第壱段); Rime's own step before them (the history search) is 第零段.
+// The main model's steps count from 1 (第壱段); Ryosanki's own step before them (the history search) is 第零段.
 // A message sent during the turn isn't a step: it shows as the message it was (❯), where the main model got it.
 const isStep = (s: Step) => !s.pre && !s.said
 const stepNumber = (steps: Step[], i: number) => (steps[i].pre ? 0 : steps.slice(0, i + 1).filter(isStep).length)
@@ -77,9 +79,9 @@ try {
   branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim()
 } catch {}
 
-// `rime --resume` without an id opens the session picker, like Claude Code (piped input: the most recent).
+// `ryosanki --resume` without an id opens the session picker, like Claude Code (piped input: the most recent).
 const args = process.argv.slice(2)
-// Anything else is an error that opens nothing, like Claude Code's (2026-12-17, the user: "rime --resumme" opened a
+// Anything else is an error that opens nothing, like Claude Code's (2026-12-17, the user: "ryosanki --resumme" opened a
 // new session): `error: unknown option '--resumme'` and `(Did you mean --resume?)`.
 const wrong = args[0] === '--resume' ? args[2] : args[0]
 if (wrong !== undefined) {
@@ -88,7 +90,7 @@ if (wrong !== undefined) {
     for (const [i, x] of [...a].entries()) row = row.reduce<number[]>((next, _, j) => [...next, j ? Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (x === b[j - 1] ? 0 : 1)) : i + 1], [])
     return row[b.length] <= 2
   }
-  console.error(wrong.startsWith('-') ? `error: unknown option '${wrong}'${near(wrong, '--resume') ? '\n(Did you mean --resume?)' : ''}` : `error: unexpected argument '${wrong}'\nUsage: rime [--resume [id]]`)
+  console.error(wrong.startsWith('-') ? `error: unknown option '${wrong}'${near(wrong, '--resume') ? '\n(Did you mean --resume?)' : ''}` : `error: unexpected argument '${wrong}'\nUsage: ryosanki [--resume [id]]`)
   process.exit(1)
 }
 let resumeId = args[1]
@@ -102,10 +104,10 @@ if (args[0] === '--resume' && !resumeId && process.stdin.isTTY && process.stdout
   })
   if (!picked) process.exit(0)
   if (picked.project !== project) {
-    // Tools run in the folder Rime starts in, so a session continues in its own folder.
+    // Tools run in the folder Ryosanki starts in, so a session continues in its own folder.
     const dir = /^[\w./~-]+$/.test(picked.project) ? picked.project : `'${picked.project.replaceAll("'", `'\\''`)}'`
     process.stdout.write('\x1b[?1049l\x1b[?25h')
-    console.log(`This session is from another folder. Resume it with:\n${orange(`cd ${dir} && rime --resume ${picked.id}`)}`)
+    console.log(`This session is from another folder. Resume it with:\n${orange(`cd ${dir} && ryosanki --resume ${picked.id}`)}`)
     process.exit(0)
   }
   resumeId = picked.id
@@ -131,7 +133,7 @@ if (args[0] === '--resume') {
 const id = resumed?.id ?? randomUUID()
 let vectors = store.vectors && hasModel()
 const turns: Turn[] = resumed?.turns ?? []
-let chatSaved = !!resumed && store.chat(id).length > 0 // the conversation is in rime.db (table chat): the session can be resumed
+let chatSaved = !!resumed && store.chat(id).length > 0 // the conversation is in ryosanki.db (table chat): the session can be resumed
 let prompted = false // a message went to the AI in this run: the session is saved from then on
 
 let memory = store.getState(project, null) // shared by every session of this project
@@ -156,7 +158,7 @@ const effortOf = (r: Role, m: ModelName): Effort | undefined => {
 let model = modelOf('main')
 let effort = effortOf('main', model)!
 // Commands are global, not per session (2026-12-16, the user: "just like claude"): what /model or /permissions saved,
-// in this window or another Rime, is read again before every message and command.
+// in this window or another Ryosanki, is read again before every message and command.
 const refresh = () => {
   model = modelOf('main')
   effort = effortOf('main', model)!
@@ -218,7 +220,7 @@ async function listSkills() {
       rules: [s.denied.length && `DENY:${s.denied.length}`, s.allowed.length && `ALLOW:${s.allowed.length}`].filter(Boolean).join(' '),
     }
   })
-  const on = await ui.pickSkills(rows, '~/.rime/skills · .rime/skills')
+  const on = await ui.pickSkills(rows, '~/.ryosanki/skills · .ryosanki/skills')
   if (!on) return ui.write(rows.map(r => `${r.on ? '✓' : '○'} ${r.name}  ${r.cols}  ${r.rules}`).join('\n') + '\n\n') // piped: the list
   const next = rows.filter((r, i) => !on[i]).map(r => r.name)
   const changed = rows.flatMap((r, i) => (r.on !== on[i] ? [[r.name.toUpperCase(), on[i] ? 'ON' : 'OFF'] as [string, string]] : []))
@@ -238,20 +240,20 @@ async function mcpRows() {
   return [
     { section: '', name: 'ADD SERVER', key: ADD, on: true, cols: mcpNotes.get(ADD) ?? 'paste a command, URL or JSON from its instructions', tools: [] },
     ...own.map(c => ({
-      section: c.source === 'USER' ? `USER  ${USER_FILE.replace(home, '~')}` : 'PROJECT  .rime/mcp.json', name: c.name.padEnd(nameW), key: c.name, on: c.status !== 'off', state: c.status,
+      section: c.source === 'USER' ? `USER  ${USER_FILE.replace(home, '~')}` : 'PROJECT  .ryosanki/mcp.json', name: c.name.padEnd(nameW), key: c.name, on: c.status !== 'off', state: c.status,
       cols: `${KIND(c).padEnd(9)}  ${{ connected: 'CONNECTED ', 'needs-auth': 'NEEDS AUTH', failed: 'FAILED    ', off: 'OFF       ' }[c.status]}  ${c.status === 'connected' && needsToken(c.config) ? `NO TOKEN  ENTER:PASTE TOKEN${mcpNotes.has(c.name) ? `  ${mcpNotes.get(c.name)}` : ''}` : c.status === 'connected' ? counts(c.tools.length, c.reads.length) : c.status === 'needs-auth' ? 'ENTER:SIGN IN' : c.status === 'failed' ? `ENTER:RECONNECT  ${c.error ?? ''}` : ''}`,
       tools: tools(c.tools.map(t => t.name), c.reads, n => c.tools.find(t => t.name === n)?.description?.split('\n')[0] ?? ''),
     })),
   ]
 }
-// + ADD SERVER (2026-12-14; the user left the design to me: paste what the server's instructions give, Rime asks the
+// + ADD SERVER (2026-12-14; the user left the design to me: paste what the server's instructions give, Ryosanki asks the
 // rest in the 質問 box): parse the line, confirm the name and where it's for, save, connect (a remote one signs in).
 // 協議 LET'S TALK FIRST here (no model is asking): close /mcp and hand it to the main model (picked 2026-12-15).
 let mcpTalked = false
 const talkInstead = (typed = '') => void ((mcpTalked = true), ui.prefill(`Help me add an MCP server: ${typed}`.trimEnd() + (typed ? '' : ' ')))
 async function addFromMcp() {
   mcpNotes.delete(ADD)
-  const [line] = await ui.choose([{ from: 'RIME', header: 'SERVER', question: "Paste the server's command, URL, `claude mcp add …` line or JSON from its instructions.", options: [] }])
+  const [line] = await ui.choose([{ from: 'RYOSANKI', header: 'SERVER', question: "Paste the server's command, URL, `claude mcp add …` line or JSON from its instructions.", options: [] }])
   if (line?.talk) return talkInstead(line.text)
   const text = line?.text ?? ''
   if (!text) return
@@ -260,8 +262,8 @@ async function addFromMcp() {
   const kind = parsed.config.url ? (parsed.config.type === 'sse' ? 'SSE' : 'HTTP') : 'STDIO'
   const what = parsed.config.url ?? [parsed.config.command, ...(parsed.config.args ?? [])].join(' ')
   const [name, scope] = await ui.choose([
-    { from: 'RIME', header: 'NAME', question: `${kind}: ${clip(what, 60)}\nName it:`, options: [{ label: parsed.name, description: 'from what you pasted (type another to rename)' }] },
-    { from: 'RIME', header: 'SCOPE', question: 'For which projects?', options: [{ label: 'ALL PROJECTS', description: '~/.rime/mcp.json' }, { label: 'THIS PROJECT', description: folder }] },
+    { from: 'RYOSANKI', header: 'NAME', question: `${kind}: ${clip(what, 60)}\nName it:`, options: [{ label: parsed.name, description: 'from what you pasted (type another to rename)' }] },
+    { from: 'RYOSANKI', header: 'SCOPE', question: 'For which projects?', options: [{ label: 'ALL PROJECTS', description: '~/.ryosanki/mcp.json' }, { label: 'THIS PROJECT', description: folder }] },
   ])
   if (name?.talk || scope?.talk) return talkInstead(text)
   if (!name || !scope) return
@@ -326,7 +328,7 @@ async function listMcp() {
 // block, questions (質問) still ask), with a hazard line above the input and PERMISSIONS:BYPASS in the header.
 const BYPASS_HERE = `permissions.bypass.${project}`
 const BYPASS_ALL = 'permissions.bypass.all'
-let bypassSession = false // 全承認 BYPASS · THIS SESSION: not saved, ends when Rime exits
+let bypassSession = false // 全承認 BYPASS · THIS SESSION: not saved, ends when Ryosanki exits
 const bypassMode = () => (store.getSetting(BYPASS_ALL) === 'on' ? 'EVERYWHERE' : store.getSetting(BYPASS_HERE) === 'on' ? 'THIS PROJECT' : bypassSession ? 'THIS SESSION' : '')
 const showBypass = () => ui.danger(bypassMode())
 // The 提訴 request, or in bypass an approval without asking that still leaves its 決議 line.
@@ -342,7 +344,7 @@ async function permissions(arg: string) {
   if (arg.trim() && typed < 0) return ui.write(`${alert(' 警告 ')} ${red(`Unknown mode ${arg.trim()}.`)} Modes: ${MODES.join(', ')}.\n\n`)
   const i = typed >= 0 ? typed : await ui.pickMode(`${orange('権限')} ${styleText('bold', 'PERMISSIONS')} ${dim('·')} ${styleText('bold', 'THIS PROJECT')}`, [
     { label: '標準 NORMAL', detail: 'reads run freely, the rest asks (提訴)' },
-    { label: '全承認 BYPASS · THIS SESSION', detail: 'every request approved without asking, until Rime exits, not saved' },
+    { label: '全承認 BYPASS · THIS SESSION', detail: 'every request approved without asking, until Ryosanki exits, not saved' },
     { label: '全承認 BYPASS · THIS PROJECT', detail: 'every request approved without asking, in this folder, saved' },
     { label: '全承認 BYPASS · EVERYWHERE', detail: 'every request approved without asking, every project and session, saved' },
   ], now)
@@ -351,17 +353,17 @@ async function permissions(arg: string) {
   store.setSetting(BYPASS_HERE, i === 2 ? 'on' : 'off')
   bypassSession = i === 1
   showBypass()
-  ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', MODE_NAMES[i]]])}  ${dim(i === 1 ? 'until Rime exits: requests run without asking' : i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
+  ui.write(`${orangeDim('決定')} ${telemetry([['PERMISSIONS', MODE_NAMES[i]]])}  ${dim(i === 1 ? 'until Ryosanki exits: requests run without asking' : i ? 'saved: requests run without asking' : 'saved: requests ask again')}\n\n`)
 }
 // /computer (2026-12-17, the user picked S-A R-A A-A from docs/computer-drafts.ts; the defaults for the rest): the tool's
 // switch (global like every command, on unless turned off: the user, 2026-12-17, "the TOOL in COMPUTER should be ON by default"), each app's access in this project (settings
-// computer.apps.<folder>: READ AND ACT, READ ONLY or NEVER, on or off, last use), and the apps approved until Rime
+// computer.apps.<folder>: READ AND ACT, READ ONLY or NEVER, on or off, last use), and the apps approved until Ryosanki
 // exits. One approval covers reading, screenshots and acting in an app (A-A); NEVER is refused even in bypass.
 type AppAccess = { access: number; on: boolean; last?: string } // access: an index in ACCESS (0 act, 1 read, 2 never)
 const appsKey = `computer.apps.${project}`
 const savedApps = (): Record<string, AppAccess> => JSON.parse(store.getSetting(appsKey) ?? '{}')
 const saveApps = (apps: Record<string, AppAccess>) => store.setSetting(appsKey, JSON.stringify(apps))
-const sessionApps = new Map<string, string | undefined>() // approved until Rime exits → last use
+const sessionApps = new Map<string, string | undefined>() // approved until Ryosanki exits → last use
 const computerOn = () => store.getSetting('computer.on') !== 'off'
 const named = (app: string) => Object.keys(savedApps()).find(k => k.toLowerCase() === app.toLowerCase()) ?? [...sessionApps.keys()].find(k => k.toLowerCase() === app.toLowerCase()) ?? app
 const computerAccess = {
@@ -407,7 +409,7 @@ async function computerScreen() {
   const view = () => {
     const apps = savedApps()
     const rows: ComputerRow[] = [
-      ...PERMS.map(p => ({ section: `MACOS  permissions for ${TERMINAL}, the app Rime runs in`, key: p.key, mark: p.ok ? green('✓') : red('✗'), text: `${pad(p.label, 18)}${pad(p.ok ? 'GRANTED' : 'MISSING', 9)}${p.ok ? '' : 'ENTER:OPEN SYSTEM SETTINGS · '}${p.what}` })),
+      ...PERMS.map(p => ({ section: `MACOS  permissions for ${TERMINAL}, the app Ryosanki runs in`, key: p.key, mark: p.ok ? green('✓') : red('✗'), text: `${pad(p.label, 18)}${pad(p.ok ? 'GRANTED' : 'MISSING', 9)}${p.ok ? '' : 'ENTER:OPEN SYSTEM SETTINGS · '}${p.what}` })),
       { section: 'TOOL  its description goes to the main model only while on', key: 'tool', mark: computerOn() ? green('✓') : dim('○'), text: `${pad('COMPUTER', 18)}${pad(computerOn() ? 'ON' : 'OFF', 9)}the main model may read and drive the apps below`, off: !computerOn() },
     ]
     const section = 'APPS  Space on/off · Enter: access or remove · a new app asks first (提訴)'
@@ -463,7 +465,7 @@ async function settings() {
 }
 // Every command is listed in DECISIONS.md ("Commands"); add it there when adding it here.
 const commands: Command[] = [
-  { name: '/exit', desc: 'Exit Rime', run: () => ui.close() },
+  { name: '/exit', desc: 'Exit Ryosanki', run: () => ui.close() },
   { name: '/model', desc: 'Choose the model and effort', run: setModel },
   { name: '/skills', desc: 'See and turn on or off the skills the agents use', run: listSkills },
   { name: '/mcp', desc: 'See, add, sign in to and turn on or off the MCP servers', run: listMcp },
@@ -472,7 +474,7 @@ const commands: Command[] = [
   { name: '/computer', desc: 'Let the main model read and drive Mac apps, and which apps', run: computerScreen },
 ]
 
-// The SDK's fixed part of every call (its prompt lines, the environment block, Rime's system prompt and tool
+// The SDK's fixed part of every call (its prompt lines, the environment block, Ryosanki's system prompt and tool
 // schemas): ~2.2k (measured 2026-12-13), so the sync rate shows from the start. After each call, the backend's real
 // count of the first step corrects the estimates: a big message sets the characters per token, a small one
 // (mostly the fixed part) the fixed part.
@@ -493,7 +495,7 @@ function meter(): Turn['meter'] {
 }
 
 // Right-aligned above the input, the sync rate: the share of the history the next call doesn't resend, in
-// EVA-02 red (a full bar = Rime doing its job). The exact numbers are in the line under each reply.
+// EVA-02 red (a full bar = Ryosanki doing its job). The exact numbers are in the line under each reply.
 // A new rate counts to its value over a second at 10 frames a second, like the response timer (from 0 the
 // first time).
 let shown = 0
@@ -514,7 +516,7 @@ function showContext() {
 }
 
 // Embed every turn that isn't yet: a new one right after it's saved, then old ones (backfill). Progress
-// is in the database, so whatever is left when Rime exits continues next time; the embedder exits with Rime.
+// is in the database, so whatever is left when Ryosanki exits continues next time; the embedder exits with Ryosanki.
 let indexing = false
 let left = 0 // turns still to embed
 async function index() {
@@ -578,7 +580,7 @@ let abort: AbortController | undefined // the running turn; Esc aborts it
 // Auto continue (2026-12-15): a turn that hit its limit goes on in a new turn by itself, at most MAX_HANDOVERS in a row
 // (a task that never finishes would hand over forever: that's a bigger loop); a message from the user starts the count again.
 let handovers = 0
-const continueLine = (why: string) => `Continue the task from where the last turn stopped (Rime handed over: ${why.toLowerCase()}).`
+const continueLine = (why: string) => `Continue the task from where the last turn stopped (Ryosanki handed over: ${why.toLowerCase()}).`
 
 async function handle(line: string, images: Image[] = [], auto = false) {
   refresh()
@@ -692,13 +694,13 @@ async function handle(line: string, images: Image[] = [], auto = false) {
 }
 
 // Like Claude Code: after exiting, say how to come back to this conversation.
-const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`rime --resume ${id}`)}\n` : '')
+const farewell = () => (turns.length ? `\n${dim('Resume this session with:')}\n${orange(`ryosanki --resume ${id}`)}\n` : '')
 
 const ui = startUI(commands, handle, farewell, () => abort?.abort(), turns.map(t => t.user)) // ↑ history: this session's messages only
 setAsker(ui.choose) // MCP servers' questions (elicitation) go to the 質問 box
 // A line in the chat for every change to a job (C-A, picked 2026-12-15 from docs/exit-drafts.ts): 決定 when the user did
 // it, 監視 when the job or the main model did. The main model hears every change in its next message (# Background jobs)
-// and is woken only when a job ends or fails by itself while Rime is open (a new turn when idle, like Claude Code).
+// and is woken only when a job ends or fails by itself while Ryosanki is open (a new turn when idle, like Claude Code).
 onJobChange(e => {
   const time: [string, string] = ['TIME', runtime(e.ms)]
   const name = clip(e.title, 60)
@@ -706,8 +708,8 @@ onJobChange(e => {
   if (e.kind === 'started') return line('監視', 'STARTED', [], `${e.title === e.command.split('\n')[0] ? '' : `${clip(e.command.split('\n')[0], 60)} · `}by MAIN`)
   if (e.kind === 'attached') return line('監視', 'ATTACHED', [time], 'left running last time, found again')
   if (e.kind === 'stopped') return e.by === 'user' ? line('決定', 'STOPPED BY YOU', [time], 'X in the jobs panel') : line('監視', 'STOPPED BY MAIN', [time], 'the job tool')
-  line('監視', e.kind === 'failed' ? 'FAILED' : 'ENDED', [time, ['EXIT', e.exit]], e.away ? 'while Rime was closed' : '')
-  if (!e.away) ui.send(`(From Rime, not the user) Background job ${e.id} ${e.kind} (exit ${e.exit}): ${clip(e.title, 120)}. Read its output with the job tool and carry on or report.`)
+  line('監視', e.kind === 'failed' ? 'FAILED' : 'ENDED', [time, ['EXIT', e.exit]], e.away ? 'while Ryosanki was closed' : '')
+  if (!e.away) ui.send(`(From Ryosanki, not the user) Background job ${e.id} ${e.kind} (exit ${e.exit}): ${clip(e.title, 120)}. Read its output with the job tool and carry on or report.`)
 })
 // Background helper tasks, the same C-A lines with HELPER (picked 2026-12-15, docs/helpers-drafts.ts). When one ends or
 // fails, the main model gets its answer as a message (a new turn when idle); stopped by the user, it hears it next time.
@@ -720,17 +722,17 @@ onTaskChange(e => {
   const answer = e.answer.split(RAW)[0].trim()
   if (e.kind === 'failed') line('監視', 'FAILED', [time], clip(answer.split('\n')[0], 60))
   else line('監視', 'ENDED', [time, ['TOKENS', kn(e.tokens)]])
-  ui.send(`(From Rime, not the user) Background helper ${e.id} (${e.who}) ${e.kind}: ${clip(e.title, 120)}. Its answer:\n\n${answer.length > 4000 ? answer.slice(0, 4000) + '\n[answer cut: open helper ' + e.id + ' for all of it]' : answer}${e.answer.includes(RAW) ? `\n[full output: open helper ${e.id}]` : ''}\n\nCarry on with it or report it to the user.`)
+  ui.send(`(From Ryosanki, not the user) Background helper ${e.id} (${e.who}) ${e.kind}: ${clip(e.title, 120)}. Its answer:\n\n${answer.length > 4000 ? answer.slice(0, 4000) + '\n[answer cut: open helper ' + e.id + ' for all of it]' : answer}${e.answer.includes(RAW) ? `\n[full output: open helper ${e.id}]` : ''}\n\nCarry on with it or report it to the user.`)
 })
 // Header in Claude Code's place and shape. Logo: a hazard chip in EVA-02 colours (orange stripes, red
-// chip with its green eyes, 霧氷 = "rime ice"). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
+// chip with its green eyes, 量産機 = "mass-production unit"; 霧氷 "rime ice" until the rename, 2026-12-19). Beside it: name + version, KEY:VALUE telemetry, folder + branch.
 // Redrawn when it changes: MODEL after /model, SESSION from NEW to the id once the first message is saved (only
 // then can it be resumed). The 起動 boot line under it was removed on 2026-12-13 (asked).
-const stripes = orange('╱'.repeat(8))
+const stripes = orange('╱'.repeat(10)) // as wide as the chip: 1 + 1 + 6 (量産機) + 1 + 1 cells
 const header = () =>
   [
-    ` ${stripes}   ${styleText('bold', 'RIME')} ${dim(`v${VERSION}`)}`,
-    ` ${onRed(' ')}${eye('▪')}${onRed('霧氷')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length || chatSaved ? id.slice(0, 8) : 'NEW']])}`,
+    ` ${stripes}   ${styleText('bold', 'RYOSANKI')} ${dim(`v${VERSION}`)}`,
+    ` ${onRed(' ')}${eye('▪')}${onRed('量産機')}${eye('▪')}${onRed(' ')}   ${telemetry([['BACKEND', 'CLAUDE'], ['MODEL', `${model.toUpperCase()}/${effort.toUpperCase()}`], ['SESSION', turns.length || chatSaved ? id.slice(0, 8) : 'NEW']])}`,
     ` ${stripes}   ${dim(branch ? `${folder} · ${branch}` : folder)}`,
   ].join('\n') + '\n\n'
 ui.header(header())
@@ -753,7 +755,7 @@ void (async () => {
 
 // A resumed session opens with a title card, like an episode's: 第参話 = this folder's 3rd session.
 if (resumed) ui.write(`${titleCard(store.sessions(project).find(r => r.id === id)!, (process.stdout.columns || 80) - 1)}\n\n`)
-// The conversation is saved as shown (table chat, 2026-12-15: the user: "everything in the rime chat should go in the
+// The conversation is saved as shown (table chat, 2026-12-15: the user: "everything in the ryosanki chat should go in the
 // db" — commands, their output, approvals, answers and notices were lost on resume, which rebuilt only the turns).
 // Pieces are joined while they're the same kind and saved every 500 ms and on exit. Resuming replays them; a session
 // from before (no chat saved) is rebuilt from its turns once and that is saved, so it's complete from then on.
@@ -785,6 +787,6 @@ else {
 }
 ui.recorder(recordChat)
 attachJobs(project) // jobs left running here last time (放置 at exit): back in the list, with an ATTACHED line
-if (imported) ui.write(`${orangeDim('接続')} ${telemetry([['MCP', `${imported} SERVERS IMPORTED`]])}  ${dim(`from Claude Code to ${USER_FILE.replace(home, '~')}; Rime reads only its own file from now on`)}\n\n`)
+if (imported) ui.write(`${orangeDim('接続')} ${telemetry([['MCP', `${imported} SERVERS IMPORTED`]])}  ${dim(`from Claude Code to ${USER_FILE.replace(home, '~')}; Ryosanki reads only its own file from now on`)}\n\n`)
 showContext()
 void index().then(summarizeTurns)

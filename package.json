@@ -1,11 +1,11 @@
 {
-  "name": "rime",
+  "name": "ryosanki",
   "version": "0.0.17",
   "description": "A coding CLI that never runs out of context.",
   "private": true,
   "type": "module",
   "bin": {
-    "rime": "src/main.ts"
+    "ryosanki": "src/main.ts"
   },
   "engines": {
     "node": ">=24"

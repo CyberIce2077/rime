@@ -239,7 +239,7 @@ function copy(text: string) {
 }
 
 // macOS: does the clipboard hold an image? (Checked every 2 s for the hint above the input.)
-// ponytail: macOS only (osascript); xclip / PowerShell when Rime runs elsewhere
+// ponytail: macOS only (osascript); xclip / PowerShell when Ryosanki runs elsewhere
 const hasClipboardImage = () =>
   new Promise<boolean>(done =>
     process.platform !== 'darwin' ? done(false) : execFile('osascript', ['-e', 'clipboard info'], { timeout: 2000 }, (err, out) => done(!err && /«class (PNGf|TIFF)»/.test(out))),
@@ -249,7 +249,7 @@ const hasClipboardImage = () =>
 async function clipboardImage(): Promise<Image | undefined> {
   if (process.platform !== 'darwin') return
   const run = promisify(execFile)
-  const file = join(tmpdir(), `rime-clipboard-${process.pid}.png`)
+  const file = join(tmpdir(), `ryosanki-clipboard-${process.pid}.png`)
   try {
     await run('osascript', ['-e', `set f to open for access POSIX file "${file}" with write permission`, '-e', 'set eof f to 0', '-e', 'write (the clipboard as «class PNGf») to f', '-e', 'close access f'])
     const { stdout } = await run('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file])
@@ -282,12 +282,12 @@ export const pill = (n: number, text: string) => {
   const extra = text.split('\n').length - 1
   return extra || text.length > 800 ? `[Pasted text #${n}${extra ? ` +${extra} lines` : ''}]` : undefined
 }
-// A pasted text rides along, hidden, after its placeholder in the conversation (and so in rime.db), so a click on the
+// A pasted text rides along, hidden, after its placeholder in the conversation (and so in ryosanki.db), so a click on the
 // placeholder shows it, after a resume too (2026-12-17, the user: "clicking on [Pasted text #1 +7 lines] would reveal
 // the context same like claude"). The mark is taken out before anything is drawn.
-const PASTED = /(\[Pasted text #\d+(?: \+\d+ lines)?\])\x1b\]rime-paste;([A-Za-z0-9+/=]*)\x07/g
+const PASTED = /(\[Pasted text #\d+(?: \+\d+ lines)?\])\x1b\]ryosanki-paste;([A-Za-z0-9+/=]*)\x07/g
 export const marked = (line: string, pastes: Map<number, string>) =>
-  line.replace(PILL, (m, n: string) => (pastes.has(+n) ? `${m}\x1b]rime-paste;${Buffer.from(pastes.get(+n)!).toString('base64')}\x07` : m))
+  line.replace(PILL, (m, n: string) => (pastes.has(+n) ? `${m}\x1b]ryosanki-paste;${Buffer.from(pastes.get(+n)!).toString('base64')}\x07` : m))
 export const unmarked = (line: string) => line.replace(PASTED, '$1')
 // Each placeholder replaced by its text, dim, the text's later lines indented like the input's.
 export const revealed = (line: string) =>
@@ -377,7 +377,7 @@ export const kn = (n: number) => (n < 1000 ? `${n}` : n < 999_950 ? `${(n / 1000
 // Under each reply, live and when resumed (2026-12-14, picked by the user: cost and the sizes breakdown were for
 // testing): MAIN and HELPERS (tokens of the main model and of the helper models, adding up to the turn), CACHED (the
 // share of those tokens read from the cache), TIME last. STEPS was dropped from the line (asked); it and the rest
-// (per model and job, written, the sizes meter) stay saved in rime.db for /stats. TIME only on turns saved since then.
+// (per model and job, written, the sizes meter) stay saved in ryosanki.db for /stats. TIME only on turns saved since then.
 const secs = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m ${String(Math.round(ms / 1000) % 60).padStart(2, '0')}s`)
 // The turn as it ran: its one-line summary (a helper call after the reply) isn't on the line, so a resumed line reads as
 // it did live; it stays saved for /stats.
@@ -405,7 +405,7 @@ export const skillFooter = (k: { rows: SkillRow[]; paths: string }) => `~${kn(k.
 // /mcp's state line: how many servers are connected and how many wait for a sign-in.
 export const mcpFooter = (rows: McpRow[]) => {
   const n = (re: RegExp) => rows.filter(r => re.test(r.cols)).length
-  return [`${n(/CONNECTED /)} CONNECTED`, n(/NEEDS AUTH/) && `${n(/NEEDS AUTH/)} NEED SIGN-IN`, n(/FAILED/) && `${n(/FAILED/)} FAILED`, '~/.rime/mcp.json'].filter(Boolean).join(' · ')
+  return [`${n(/CONNECTED /)} CONNECTED`, n(/NEEDS AUTH/) && `${n(/NEEDS AUTH/)} NEED SIGN-IN`, n(/FAILED/) && `${n(/FAILED/)} FAILED`, '~/.ryosanki/mcp.json'].filter(Boolean).join(' · ')
 }
 // "2.1 s", "1m 05s"
 export const took = (ms: number) => (ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60_000)}m ${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}s`)
@@ -466,7 +466,7 @@ export const runtime = (ms: number) => {
   const s = Math.floor(ms / 1000)
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, '0')}m`
 }
-// Exiting with jobs running (E-A): Rime's own actions as kanji + caps, like 承認 APPROVE.
+// Exiting with jobs running (E-A): Ryosanki's own actions as kanji + caps, like 承認 APPROVE.
 const EXIT_CHOICES = [['停止', 'STOP THEM AND EXIT'], ['放置', 'LEAVE THEM RUNNING AND EXIT'], ['残留', 'STAY']] as const
 // S-B: at the right of the status line, before the bypass sign, while a job runs.
 // S-A (2026-12-15, with background helpers): one count for jobs and helpers that run or wait.
@@ -609,7 +609,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const revealing = new Set<number>() // the lines whose pasted texts are shown (clicked)
   let pending = '' // streamed output without its newline yet
   let pendingMd = false // the pending line is the main model's markdown (styled when shown and when finished)
-  let md = markdown() // markdown state (code blocks) for the main model's reply; reset by Rime's own lines
+  let md = markdown() // markdown state (code blocks) for the main model's reply; reset by Ryosanki's own lines
   let input = ''
   let cursor = 0
   let selected = 0
@@ -639,7 +639,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // and which row each screen row shows (-1: blank space between the conversation and the input).
   // last: last conversation row on screen; space: screen rows the conversation has
   // A tool request waiting for the user (提訴): ← → choose, Enter confirms, Esc denies.
-  // 提訴 (2026-12-14, design A picked: one line): 承認 approve, 常時 always approve (offered when Rime can name what it
+  // 提訴 (2026-12-14, design A picked: one line): 承認 approve, 常時 always approve (offered when Ryosanki can name what it
   // would allow: always = that, shown in the 決議 line), 否決 deny; typing selects deny and writes why.
   // from: who asks, in the title (picked T-A, 2026-12-14): MAIN, or OPS · <server> for a helper's server tool.
   let asking: { name: string; detail: string; always?: string; from: string; at: number; why: string; done: (d: Decision) => void } | undefined
@@ -657,7 +657,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   // /skills (design A, picked 2026-12-14, like Claude Code's): ↑↓, Space on/off, typing searches, Esc closes.
   let skilling: { rows: SkillRow[]; at: number; search: string; paths: string; done: (on: boolean[]) => void } | undefined
   // /mcp (2026-12-14, Claude Code's grouping in /skills' style): ↑↓, Space on/off, Enter tools or sign in, Esc.
-  // viewing: the server whose tools are shown; working: what Rime is doing for it (signing in, connecting).
+  // viewing: the server whose tools are shown; working: what Ryosanki is doing for it (signing in, connecting).
   // The jobs panel (↓ on an empty input): the list, or one job (viewing: its id).
   // sel: the selected row by kind and id, so a helper added above it doesn't shift the selection onto another row.
   let jobbing: { sel?: { kind: BgItem['kind']; id: number }; viewing?: { kind: BgItem['kind']; id: number } } | undefined
@@ -743,7 +743,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       // The permission prompt takes the input box's place, between double rules (docs/DESIGN.md).
       // Keys in the title like 履歴 HISTORY 15/15 (↑↓) in the input's top rule (asked for 2026-12-12).
       // One design for everything that asks (picked K-A T-A O-A R-A, 2026-12-14): ↑↓ through a list, who asks in the
-      // title, Rime's own actions as kanji + caps, keys written KEY · KEY · ENTER · ESC · TYPE TO ….
+      // title, Ryosanki's own actions as kanji + caps, keys written KEY · KEY · ENTER · ESC · TYPE TO ….
       const title = `${orangeDim('═══')} ${orange('提訴')} ${styleText('bold', 'REQUEST')} ${styleText('dim', '·')} ${styleText('bold', asking.from)} ${styleText('dim', '(↑↓ · ENTER · ESC · TYPE TO SAY WHY)')} `
       const option = (on: boolean, text: string) => (on ? orange(`❯ ${text}`) : styleText('dim', `  ${text}`))
       live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...requestRows(asking.name, asking.detail, w, Math.max(4, h - 10)))
@@ -903,9 +903,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     if (exiting && !asking && !questioning) {
       // In the input box's place like a 提訴 request (E-A): the running jobs, then what to do with them.
       const run = bgItems().filter(busyItem)
-      const t = `${orangeDim('═══')} ${orange('退出')} ${styleText('bold', 'EXIT')} ${styleText('dim', '·')} ${styleText('bold', 'RIME')} ${styleText('dim', '(↑↓ · ENTER · ESC)')} `
+      const t = `${orangeDim('═══')} ${orange('退出')} ${styleText('bold', 'EXIT')} ${styleText('dim', '·')} ${styleText('bold', 'RYOSANKI')} ${styleText('dim', '(↑↓ · ENTER · ESC)')} `
       const jobsN = run.filter(b => b.kind === 'job').length
-      live.push(t + orangeDim('═'.repeat(Math.max(0, w - cells(t)))), `${counted(jobsN, run.length - jobsN)} still running. They stop when Rime exits${jobsN < run.length ? ' (helpers always do)' : ''}:`)
+      live.push(t + orangeDim('═'.repeat(Math.max(0, w - cells(t)))), `${counted(jobsN, run.length - jobsN)} still running. They stop when Ryosanki exits${jobsN < run.length ? ' (helpers always do)' : ''}:`)
       const tw = Math.min(32, Math.max(0, ...run.map(b => cells(b.v.title))))
       const room = Math.max(1, h - 12)
       for (const b of run.slice(0, room)) { const name = clip(b.v.title, tw); live.push(wrap(`  ${jobBadge(b.v.state)} ${name}${' '.repeat(tw - cells(name))}  ${telemetry([[b.kind === 'job' ? 'JOB' : 'HELPER', b.v.id], ['TIME', runtime(b.v.ms)]])}`, w)[0]) }
@@ -965,13 +965,13 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       live.push(orangeDim('═'.repeat(w)))
     }
     // 警告 KEYS (2026-12-17, the user: a notice "in the place where we typically ask for permissions"): while the model's
-    // command sends keys to the app in front (osascript System Events, cliclick), they can land in Rime's terminal:
+    // command sends keys to the app in front (osascript System Events, cliclick), they can land in Ryosanki's terminal:
     // its `key code 53` stopped its own turn as an Esc. Every key but Ctrl+C is held back until the command ends.
     const guarding = busy && !asking && !questioning && sendingKeys()
     if (!guarding) heldBack = 0
     if (guarding) {
       const title = `${orangeDim('═══')} ${orange('警告')} ${styleText('bold', 'KEYS')} ${styleText('dim', '·')} ${styleText('bold', 'MAIN')} ${styleText('dim', '(CTRL+C STOPS THE REPLY)')} `
-      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...wordWrap("The model's command is sending keys to the app in front, which can be this terminal. Rime holds back every key until the command ends, so none of them stops the reply or lands in your input.", w))
+      live.push(title + orangeDim('═'.repeat(Math.max(0, w - cells(title)))), ...wordWrap("The model's command is sending keys to the app in front, which can be this terminal. Ryosanki holds back every key until the command ends, so none of them stops the reply or lands in your input.", w))
       if (heldBack) live.push(telemetry([['KEYS HELD BACK', heldBack]]))
       live.push(orangeDim('═'.repeat(w)))
     }
@@ -1014,9 +1014,9 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     out.write(`\x1b[?2026h\x1b[?25l\x1b[H${screen}\x1b[${row};${col}H${guarding || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting || computing ? '' : '\x1b[?25h'}\x1b[?2026l`) // ?2026: drawn as one frame
   }
 
-  // claude: the text is the main model's reply (markdown, styled line by line); anything else is Rime's own and ends a
+  // claude: the text is the main model's reply (markdown, styled line by line); anything else is Ryosanki's own and ends a
   // code block.
-  // Everything written to the conversation also goes to the recorder (main.ts saves it in rime.db), so a resumed
+  // Everything written to the conversation also goes to the recorder (main.ts saves it in ryosanki.db), so a resumed
   // session shows exactly what was there (2026-12-15).
   let record: ((text: string, claude: boolean) => void) | undefined
   function write(text: string, claude = false) {
@@ -1026,7 +1026,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     for (const [i, p] of parts.entries()) {
       const asMd = claude || (i === 0 && pendingMd)
       if (!asMd) md = markdown()
-      if (!asMd && p.includes('\x1b]rime-paste;')) marks.set(lines.length, p)
+      if (!asMd && p.includes('\x1b]ryosanki-paste;')) marks.set(lines.length, p)
       const line = asMd ? md.line(p) : unmarked(p)
       if (line !== null) lines.push(line)
     }
@@ -1085,7 +1085,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   }
   // The waiting messages, for the main model's next step: as typed (for the transcript), in full, with their images.
   const take = () => queue.splice(0).map(line => ({ line, shown: marked(line, pastes), full: expand(line, pastes), images: consume(line) }))
-  // A message from Rime itself (a background job ended, 2026-12-15): sent like one of the user's, now when idle, or with
+  // A message from Ryosanki itself (a background job ended, 2026-12-15): sent like one of the user's, now when idle, or with
   // the next tool while the main model works (or after a screen like /model closes, at the next turn).
   const send = (line: string) => void (busy || asking || picking || skilling || mcping || moding || questioning || jobbing || exiting || computing ? (queue.push(line), render()) : submit(line, true))
   // ↑: the last waiting message back into the input (above what's being typed), to edit or clear.
@@ -1098,10 +1098,10 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   }
 
   // Alternate screen + mouse reporting with drags (SGR), like Claude Code. On exit the terminal comes back
-  // exactly as it was before Rime started, and the farewell is printed there.
-  // Rime draws and copies the selection itself (the terminal's own needs ⌘R in Terminal, ⌥ in iTerm2).
+  // exactly as it was before Ryosanki started, and the farewell is printed there.
+  // Ryosanki draws and copies the selection itself (the terminal's own needs ⌘R in Terminal, ⌥ in iTerm2).
   out.write('\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h')
-  // closed: after this nothing draws (a late render, e.g. the chat saved on exit, drew Rime over the terminal again)
+  // closed: after this nothing draws (a late render, e.g. the chat saved on exit, drew Ryosanki over the terminal again)
   process.on('exit', () => (closed = true) && out.write(`\x1b[?2004l\x1b[?1002l\x1b[?1006l\x1b[?1049l\x1b[?25h${farewell().replaceAll('\n', '\r\n')}`))
 
   function notify(text: string, ms = NOTICE_MS) {
@@ -1191,14 +1191,14 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     scroll = 0
     render()
   }
-  // The choice leaves its 決定 line (saved, so a resumed session shows how Rime was left), then exits or stays.
+  // The choice leaves its 決定 line (saved, so a resumed session shows how Ryosanki was left), then exits or stays.
   function exitDone(i: number) {
     const run = bgItems().filter(busyItem)
     const jobsN = run.filter(b => b.kind === 'job').length
     const them = counted(jobsN, run.length - jobsN)
     exiting = undefined
-    if (i === 0) return void (write(`${orangeDim('決定')} ${onError(' 停止 ')} ${styleText('dim', `${them} stopped · Rime exited`)}\n\n`), process.exit(0))
-    if (i === 1) return void (leaveJobs(process.cwd()), write(`${orangeDim('決定')} ${onGreen(' 放置 ')} ${styleText('dim', `${[jobsN && `${counted(jobsN, 0)} left running · output in ~/.rime/jobs/`, jobsN < run.length && `${counted(0, run.length - jobsN)} stopped`].filter(Boolean).join(' · ')} · Rime exited`)}\n\n`), process.exit(0))
+    if (i === 0) return void (write(`${orangeDim('決定')} ${onError(' 停止 ')} ${styleText('dim', `${them} stopped · Ryosanki exited`)}\n\n`), process.exit(0))
+    if (i === 1) return void (leaveJobs(process.cwd()), write(`${orangeDim('決定')} ${onGreen(' 放置 ')} ${styleText('dim', `${[jobsN && `${counted(jobsN, 0)} left running · output in ~/.ryosanki/jobs/`, jobsN < run.length && `${counted(0, run.length - jobsN)} stopped`].filter(Boolean).join(' · ')} · Ryosanki exited`)}\n\n`), process.exit(0))
     write(`${orangeDim('決定')} ${styleText('dim', ' 残留 ')} ${styleText('dim', `stayed · ${them} still running`)}\n\n`)
     render()
     next()
@@ -1543,7 +1543,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
     qz.i = next
     render()
   }
-  // Esc or Ctrl+C (2026-12-17, the user: "I wanted to cancel … Esc didn't cancel and rime assume my blank answer"):
+  // Esc or Ctrl+C (2026-12-17, the user: "I wanted to cancel … Esc didn't cancel and ryosanki assume my blank answer"):
   // no answer goes back, every question ends, and the reply stops like Esc anywhere else in a turn; a background
   // helper's questions (from HELPER …) stop only that helper's question, the main model keeps working.
   function cancelQuestions() {
@@ -1579,12 +1579,12 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
         questioning = { qs, i: 0, each: qs.map(() => ({ at: 0, typed: '', checked: new Set<number>(), note: '' })), noting: false, answers: qs.map(() => null), done }
         scroll = 0
         render()
-      }, { kind: '質問', from: (qs[0]?.from ?? 'MAIN').toUpperCase(), text: qs[0]?.question.split('\n')[0] ?? '' }, qs[0]?.from === 'RIME'),
+      }, { kind: '質問', from: (qs[0]?.from ?? 'MAIN').toUpperCase(), text: qs[0]?.question.split('\n')[0] ?? '' }, qs[0]?.from === 'RYOSANKI'),
     )
   // One box at a time (2026-12-15, review): a request or question that comes while another is open (a background helper
   // and the main model, two helpers) waits its turn; before, it replaced the open one, whose caller then waited forever.
   // And behind an open screen (2026-12-17, the user: "add it to a queue so if you open something, a request from ai won't
-  // change your box"): a / screen, the jobs panel or the exit box stays until you close it. own: Rime's own question from
+  // change your box"): a / screen, the jobs panel or the exit box stays until you close it. own: Ryosanki's own question from
   // inside a screen (/mcp's + ADD SERVER), which opens over it as before.
   // what: the waiting box for the W-B row above a screen (kind 提訴 or 質問, who asks, its first line).
   type Waiting = { kind: '提訴' | '質問'; from: string; text: string }
@@ -1593,7 +1593,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
   const inTurn = (open: () => void, what: Waiting, own = false) => (asking || questioning || (screenOpen() && !own) ? boxes.push({ open, what }) : open())
   // The open screen, as the W-B row names it.
   const screenName = () => (picking ? '/model' : skilling ? '/skills' : mcping ? '/mcp' : moding ? (moding.on ? '/settings' : '/permissions') : computing ? '/computer' : jobbing ? 'the jobs panel' : 'the exit box')
-  // A box or screen closed: the next waiting box, or a message Rime itself held back while it was open (a helper's
+  // A box or screen closed: the next waiting box, or a message Ryosanki itself held back while it was open (a helper's
   // answer, a job's end), sent now if the main model isn't working (review, 2026-12-15: it waited for the next turn).
   function next() {
     const box = boxes.shift()
@@ -1630,7 +1630,7 @@ export function startUI(commands: Command[], onSubmit: (line: string, images: Im
       render()
     })
   const setDanger = (text: string) => ((danger = text), render())
-  // Closes /mcp and puts text in the input, ready to send or edit (協議 in Rime's own questions: talk to the main model).
+  // Closes /mcp and puts text in the input, ready to send or edit (協議 in Ryosanki's own questions: talk to the main model).
   const prefill = (text: string) => {
     if (mcping) {
       const m = mcping

@@ -1,8 +1,8 @@
 // Claude backend: one Agent SDK query per user message, signed in with the user's own Claude login.
-// Rime owns the context (system prompt + project memory + task state + last turns, assembled fresh) and
+// Ryosanki owns the context (system prompt + project memory + task state + last turns, assembled fresh) and
 // the tools: Claude Code's built-in tools, MCP servers, claude.ai connectors and settings are all off, so
-// every tool output passes through Rime and is capped before the model sees it. Within a turn the SDK
-// runs its own loop (steps append); between turns Rime rebuilds the prompt.
+// every tool output passes through Ryosanki and is capped before the model sees it. Within a turn the SDK
+// runs its own loop (steps append); between turns Ryosanki rebuilds the prompt.
 // ponytail: no per-step stubbing (maxTurns: 1 + sessionStore) yet; add when browser screenshots land.
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -21,12 +21,12 @@ import { ACTIONS, callLine, computer, LOOKS } from './mac.ts'
 import { cap, page, RAW, repeats, type Answer, type Called, type Decision, type ModelTokens, type Image, type Question, type ToolCall, type Usage as TurnUsage } from './context.ts'
 
 // Every SDK call: no claude.ai connectors, no Claude Code auto memory, 5-minute cache (reasons at the main query), and
-// never auto-compact: Rime rebuilds each turn from its own memory, so a turn that fills the window stops, is saved
+// never auto-compact: Ryosanki rebuilds each turn from its own memory, so a turn that fills the window stops, is saved
 // and the next turn starts fresh, the same with any provider (DECISIONS.md, 2026-12-15).
 const SDK_SETTINGS = { disableClaudeAiConnectors: true, autoMemoryEnabled: false, promptCacheTtl: '5m', autoCompactEnabled: false } as const
 // Limits of one turn (2026-12-15, the user: hand over to the next turn instead of compacting). From step WRAP_STEPS of
 // MAX_STEPS, or once a step's input passes WRAP_AT of the window, the main model is asked (with the next tool result) to
-// save its progress with update_state and end with CONTINUE_MARK; at STOP_AT of the window Rime stops the turn itself.
+// save its progress with update_state and end with CONTINUE_MARK; at STOP_AT of the window Ryosanki stops the turn itself.
 // Either way the turn comes back with handover set, and main.ts starts a fresh turn (auto continue, /settings).
 // MAX_STEPS is the runaway guard; the loop check (LOOP_REPEATS) stops a turn that is going in circles.
 const MAX_STEPS = 100
@@ -40,9 +40,9 @@ const WINDOW_CAP = 200_000
 const LOOP_REPEATS = 3
 export const CONTINUE_MARK = '[continue]'
 const wrapUp = (why: string) =>
-  `(From Rime, not the user: this turn is near its limit: ${why}. If the task is finished, finish as usual. If not, call update_state with what is done and exactly what comes next, then stop and end your reply with the line ${CONTINUE_MARK}: Rime goes on in a fresh turn with your task state.)`
+  `(From Ryosanki, not the user: this turn is near its limit: ${why}. If the task is finished, finish as usual. If not, call update_state with what is done and exactly what comes next, then stop and end your reply with the line ${CONTINUE_MARK}: Ryosanki goes on in a fresh turn with your task state.)`
 
-// The models Rime offers (/model); the default is Sonnet: in the tests of 2026-12-13 it did everything Opus did at
+// The models Ryosanki offers (/model); the default is Sonnet: in the tests of 2026-12-13 it did everything Opus did at
 // ~40% of the cost and ~55% of the time (DECISIONS.md, "Orchestration with Claude models").
 export const MODELS = {
   haiku: { id: 'claude-haiku-5-5', label: 'HAIKU 5.5', cost: '¢', speed: 'FAST' },
@@ -52,7 +52,7 @@ export const MODELS = {
 export type ModelName = keyof typeof MODELS
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export type Effort = (typeof EFFORTS)[number]
-// The jobs Rime gives Claude models, each picked in /model (design B, 2026-12-13): main runs the turn; explore reads
+// The jobs Ryosanki gives Claude models, each picked in /model (design B, 2026-12-13): main runs the turn; explore reads
 // and greps for it (the explore tool); summary writes one line per turn; rerank picks the past turns worth sending.
 // effort: the default for roles whose effort matters. Summary and rerank have none (removed again 2026-12-13): one short
 // step with a one-line or one-array answer, low effort changed nothing (1.97 vs 1.98 s), and the rerank test ran without.
@@ -71,10 +71,10 @@ export const DEFAULT_EFFORT: Effort = ROLES.main.effort
 export const EXPLORER = MODELS[ROLES.explore.model].id
 const READ_LINES = 500 // a read shows this many lines from offset; the model pages with offset
 
-// input/cached/output: the whole turn. start: what the first step sent (Rime's call plus the SDK's fixed
+// input/cached/output: the whole turn. start: what the first step sent (Ryosanki's call plus the SDK's fixed
 // part); added: what the turn's steps added on top (replies, tool calls, tool results).
 export type Usage = TurnUsage & { added: number }
-// The SDK's per-model counts of one query, as Rime's record (input: everything read, cached and written included).
+// The SDK's per-model counts of one query, as Ryosanki's record (input: everything read, cached and written included).
 // The main query also has a small call of the CLI's own on another model (Haiku, ~1.2k in, every turn; found
 // 2026-12-14): recorded as role 'sdk'.
 const tokensOf = (role: string, mu: Record<string, { inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number }>): ModelTokens[] =>
@@ -101,7 +101,7 @@ export type Events = {
   // Messages the user sent while the main model worked, taken right after a tool finishes: they go in with its result, so
   // The main model reads them at its next step (DECISIONS.md, steering, 2026-12-13).
   take: () => { text: string; images: Image[] }[]
-  notice: (text: string) => void // Rime's own note in the turn (the wrap-up request)
+  notice: (text: string) => void // Ryosanki's own note in the turn (the wrap-up request)
 }
 // handover: why the turn should go on in a new one (the step limit, the context window), when it should.
 export type Result = { reply: string; final?: string; tools: ToolCall[]; usage?: Usage; error?: string; handover?: string }
@@ -114,7 +114,7 @@ export type Result = { reply: string; final?: string; tools: ToolCall[]; usage?:
 export type Models = { effort?: Options['effort']; model?: string; explorer?: string | null; explorerEffort?: Effort; ops?: { servers: OpsServer[]; model: string; effort: Effort }; skillsOff?: string[]; approved?: string[]; loopCheck?: boolean; computer?: ComputerAccess }
 export type ComputerAccess = { may: (app: string, act: boolean) => 'yes' | 'ask' | 'never'; grant: (app: string, always: boolean) => void; used: (app: string) => void }
 
-// A path inside the project folder, or an error: write and edit stay in the folder Rime started in.
+// A path inside the project folder, or an error: write and edit stay in the folder Ryosanki started in.
 export function inside(cwd: string, path: string) {
   const full = resolve(cwd, path)
   const rel = relative(cwd, full)
@@ -179,7 +179,7 @@ export function readImage(full: string): Seen | undefined {
       const [w, h] = size(full)
       dims = `${w}×${h}`
       if (Math.max(w, h) > IMAGE_SIDE) {
-        file = join(tmpdir(), `rime-image-${process.pid}${extname(full)}`)
+        file = join(tmpdir(), `ryosanki-image-${process.pid}${extname(full)}`)
         execFileSync('sips', ['-Z', String(IMAGE_SIDE), full, '--out', file], { stdio: 'ignore' })
         dims += `, sent as ${size(file).join('×')}`
       }
@@ -339,7 +339,7 @@ export async function askUser(choose: Events['choose'], questions: Question[], f
   return lines.join('\n') + (answers.some(r => !r) ? '\nFor a skipped question, decide yourself if you can, or ask in your reply.' : '')
 }
 
-// The ops helpers' servers: only Rime's own (mcp.ts, ~/.rime/mcp.json, connected by Rime). Nothing comes from the
+// The ops helpers' servers: only Ryosanki's own (mcp.ts, ~/.ryosanki/mcp.json, connected by Ryosanki). Nothing comes from the
 // Claude account (claude.ai connectors, Claude in Chrome): Claude is only the model API (user, 2026-12-14).
 // name: what the main model picks servers by; reads: tools that run without approval.
 export type OpsServer = { name: string; conn: Conn; tools: string[]; reads: string[] }
@@ -351,8 +351,8 @@ const OPS_HINT = `For work outside the code (email, chat, issues, docs, the brow
 const OPS_MAX = 4000 // characters of the answer the main model sees
 const OPS_CONTEXT = 200_000 // characters of each earlier result handed to a helper (~50k tokens)
 const showInput = (input: Record<string, unknown>) => Object.entries(input).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join('\n')
-// One of Rime's own servers as an in-process server for the helper: the same tools and schemas, each call passed to
-// Rime's connection (so Rime keeps the connection and the sign-in; the CLI never sees the config).
+// One of Ryosanki's own servers as an in-process server for the helper: the same tools and schemas, each call passed to
+// Ryosanki's connection (so Ryosanki keeps the connection and the sign-in; the CLI never sees the config).
 // stop: the helper's abort; a call still waiting on the server is cancelled with it (2026-12-14: Esc during a call to
 // a server that never answered left the helper, and the turn, waiting forever: the SDK ends a query only once its
 // in-process tool calls return). No time limit of the MCP client's own: the ops call's OPS_TIMEOUT covers it.
@@ -373,23 +373,23 @@ const skillTool = (bodies: Record<string, string>) =>
 // A kept ops helper (2026-12-14, the user: "keep the helper until the cache expires"): one open query per server set,
 // model and effort; each ops call is a new message in it, so a follow-up starts from its earlier context read from the
 // cache instead of reading the pages again. It ends KEEP_MS after its last call (a cache read refreshes the 5-minute
-// lifetime, counted from the request's start), on Esc, past CONTEXT_CAP, or when Rime exits. A call while it's busy gets
+// lifetime, counted from the request's start), on Esc, past CONTEXT_CAP, or when Ryosanki exits. A call while it's busy gets
 // a helper of its own, ended after that call.
 // The window is this backend's: Anthropic's prompt cache (promptCacheTtl '5m'). Another backend exports its own
 // (0 = a fresh helper every time); shared code never hard-codes it (DECISIONS.md, warm helper).
 export const CACHE_TTL_MS = 5 * 60_000
 // Off by default (the user, 2026-12-14, after a 19-turn test on real Teams/Outlook: a kept helper read 3.2× the tokens
-// per step, 1.6× the money, with no gain in time or answers). Fresh every call; RIME_HELPER_KEEP_MS (e.g. 270000) turns
+// per step, 1.6× the money, with no gain in time or answers). Fresh every call; RYOSANKI_HELPER_KEEP_MS (e.g. 270000) turns
 // keeping back on for tests. Follow-ups get earlier results through ops' context: ["ops 1"].
-const KEEP_MS = process.env.RIME_HELPER_KEEP_MS !== undefined ? Number(process.env.RIME_HELPER_KEEP_MS) : 0
+const KEEP_MS = process.env.RYOSANKI_HELPER_KEEP_MS !== undefined ? Number(process.env.RYOSANKI_HELPER_KEEP_MS) : 0
 // Tokens in its last step: past this it's retired, the next call gets a fresh one (~15k to start). A cap of 25k was
 // applied and reverted the same day (2026-12-14, the user: test first; a helper growing to 800k is fine if it's mostly
-// cache). The env vars only for tests: RIME_HELPER_CAP_TOKENS, RIME_HELPER_KEEP_MS (0 = a fresh helper every call).
-const CONTEXT_CAP = Number(process.env.RIME_HELPER_CAP_TOKENS) || 60_000
+// cache). The env vars only for tests: RYOSANKI_HELPER_CAP_TOKENS, RYOSANKI_HELPER_KEEP_MS (0 = a fresh helper every call).
+const CONTEXT_CAP = Number(process.env.RYOSANKI_HELPER_CAP_TOKENS) || 60_000
 // One ops call's limit: a web page that never finishes loading (Teams redirecting itself to teams.cloud.microsoft and
 // hanging, 2026-12-14) left the helper and the whole turn waiting forever. Past it the helper is ended and what it
 // found so far goes back to the main model.
-const OPS_TIMEOUT = Number(process.env.RIME_OPS_TIMEOUT_MS) || 3 * 60_000 // the env var only for tests
+const OPS_TIMEOUT = Number(process.env.RYOSANKI_OPS_TIMEOUT_MS) || 3 * 60_000 // the env var only for tests
 type OpsEvents = Pick<Events, 'ask' | 'approve' | 'choose'>
 type ModelUse = Record<string, { inputTokens: number; outputTokens: number; cacheReadInputTokens: number; cacheCreationInputTokens: number }>
 type Helper = {
@@ -427,7 +427,7 @@ function startHelper(key: string, servers: OpsServer[], model: string, effort: E
     },
   }
   // The user answers the helper directly (質問), not through the main model; always loaded, not behind tool search.
-  const rime = createSdkMcpServer({ name: 'rime', version: '1', alwaysLoad: true, tools: [
+  const ryosanki = createSdkMcpServer({ name: 'ryosanki', version: '1', alwaysLoad: true, tools: [
     tool('ask', 'Ask the user when only they can decide. One question per decision; 2–4 options, the likeliest first; with more candidates, the 4 likeliest (the user can name another in their own words). Never list items in the question text. They pick, answer in their own words, or cancel (then stop).', ASK_INPUT, async a => ({ content: [{ type: 'text' as const, text: await askUser(h.events.choose, a.questions, 'OPS') }] })),
     tool('read_saved', 'Read a tool result that was too large and saved to a file (the path after "saved to:"), 500 lines at a time; page with offset.', { path: z.string(), offset: z.number().int().min(0).optional() },
       async a => ({ content: [{ type: 'text' as const, text: (() => { try { return readView(savedFile(a.path), a.offset) } catch (e) { return `Error: ${(e as Error).message}` } })() }] })),
@@ -440,12 +440,12 @@ function startHelper(key: string, servers: OpsServer[], model: string, effort: E
       settings: SDK_SETTINGS, persistSession: false, abortController: abort, maxTurns: 20,
       tools: ['ToolSearch'],
       env: { ...process.env, ENABLE_TOOL_SEARCH: 'true' },
-      mcpServers: { rime, ...Object.fromEntries(servers.map(s => [s.name, proxy(s.conn, abort.signal)])) },
+      mcpServers: { ryosanki, ...Object.fromEntries(servers.map(s => [s.name, proxy(s.conn, abort.signal)])) },
       canUseTool: async (name, input) => {
         const bare = name.slice(name.lastIndexOf('__') + 2)
-        if (name === 'ToolSearch' || name.startsWith('mcp__rime__')) return { behavior: 'allow' } // ask, read_saved, skill
+        if (name === 'ToolSearch' || name.startsWith('mcp__ryosanki__')) return { behavior: 'allow' } // ask, read_saved, skill
         // Rules name a tool bare (save_issue) or in full (mcp__linear__save_issue, to limit it to one server).
-        if (role.denied(bare) || role.denied(name)) return { behavior: 'deny', message: "Rime's skills don't allow this tool. Don't try another way; report it." }
+        if (role.denied(bare) || role.denied(name)) return { behavior: 'deny', message: "Ryosanki's skills don't allow this tool. Don't try another way; report it." }
         if (reads.has(bare) || role.allowed(bare) || role.allowed(name)) return { behavior: 'allow' }
         const server = name.startsWith('mcp__') ? name.slice(5, name.lastIndexOf('__')) : ''
         const d = await h.events.ask(bare, showInput(input), `${bare} · THIS PROJECT`, server ? `OPS · ${server}` : 'OPS')
@@ -577,7 +577,7 @@ function stepsOf(ctl: TaskCtl) {
   let counted = ''
   const label = (name: string, input: Record<string, unknown>) => {
     const bare = name.slice(name.lastIndexOf('__') + 2)
-    const server = name.startsWith('mcp__') && !name.startsWith('mcp__files__') && !name.startsWith('mcp__rime__') ? name.slice(5, name.lastIndexOf('__')).toUpperCase() + ' ' : ''
+    const server = name.startsWith('mcp__') && !name.startsWith('mcp__files__') && !name.startsWith('mcp__ryosanki__') ? name.slice(5, name.lastIndexOf('__')).toUpperCase() + ' ' : ''
     const first = Object.values(input).find(v => typeof v === 'string') as string | undefined
     return [HELPER_KANJI[bare] ?? '作戦', `${server}${server ? bare : bare.toUpperCase()}${first ? `  ${first.split('\n')[0].slice(0, 80)}` : ''}`] as [string, string]
   }
@@ -640,7 +640,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   let window = 200_000 // the main model's context window, asked of the SDK when the turn starts
   let wrapping = '' // why the main model should wrap up (told once, with the next tool result)
   let told = false
-  let stopped: { error?: string; handover?: string } | undefined // Rime stopped the turn: a loop, or the window almost full
+  let stopped: { error?: string; handover?: string } | undefined // Ryosanki stopped the turn: a loop, or the window almost full
   const stop = (why: NonNullable<typeof stopped>) => void ((stopped ??= why), abort.abort())
   const wrap =
     <A>(name: string, input: (a: A) => string, f: (a: A) => string | Seen | Promise<string | Seen>, view = (s: string) => s) =>
@@ -686,7 +686,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
     }
 
   const server = createSdkMcpServer({
-    name: 'rime',
+    name: 'ryosanki',
     version: '1',
     // A tool a skill denies is never offered (bash is checked per command instead, for bash(...) patterns).
     tools: ([
@@ -715,11 +715,11 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           writeFileSync(full, applyEdits(readFileSync(full, 'utf8'), changes))
           return changes.length > 1 ? `edited (${changes.length} changes)` : 'edited'
         })),
-      tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. Anything that may take more than a couple of minutes, or doesn't end on its own, runs in the background: set background and a description (e.g. builds, deploys, test suites, waiting on CI or another service, watchers, servers, conversions): it runs on across turns, you get a job number, read its output or stop it with the job tool, and Rime tells you when it ends. Never send keystrokes or clicks to whatever app is in front (osascript with System Events 'keystroke' or 'key code', cliclick and the like): Rime runs in that terminal, and a key there reaches it (an Esc stops this turn). To drive an app, use the computer tool; its keys go to that app only.`,
+      tool('bash', `Run a shell command in the project folder (the user approves each one). Long output is cut to its first and last 50 lines. It stops after ${BASH_TIMEOUT / 1000} s unless you give a longer timeout (seconds, at most ${BASH_MAX / 1000}); a time-out stops the command and everything it started. Anything that may take more than a couple of minutes, or doesn't end on its own, runs in the background: set background and a description (e.g. builds, deploys, test suites, waiting on CI or another service, watchers, servers, conversions): it runs on across turns, you get a job number, read its output or stop it with the job tool, and Ryosanki tells you when it ends. Never send keystrokes or clicks to whatever app is in front (osascript with System Events 'keystroke' or 'key code', cliclick and the like): Ryosanki runs in that terminal, and a key there reaches it (an Esc stops this turn). To drive an app, use the computer tool; its keys go to that app only.`,
         { command: z.string(), timeout: z.number().int().min(1).max(BASH_MAX / 1000).optional(), background: z.boolean().optional(), description: z.string().optional().describe('with background: a few words the user sees in the jobs panel, e.g. "Deploy to staging"') },
         wrap('bash', a => a.command, async a => {
           // Said plainly: the main model read "denied" as "hands off this file" and stopped editing it (2026-12-12).
-          if (main.denied('bash', a.command)) throw new Error("Rime's skills don't allow this command. Don't try another way; tell the user.")
+          if (main.denied('bash', a.command)) throw new Error("Ryosanki's skills don't allow this command. Don't try another way; tell the user.")
           if (!main.allowed('bash', a.command)) {
             const pattern = bashPattern(a.command)
             const d = await events.ask('bash', a.command, pattern && `${pattern} · THIS PROJECT`, 'MAIN')
@@ -755,7 +755,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
           const answer = s.split(RAW)[0]
           return (answer.length > OPS_MAX ? answer.slice(0, OPS_MAX) + '\n[answer cut]' : answer) + (s.includes(RAW) ? `\n[full output: ops ${opsOut.indexOf(s) + 1}]` : '') // by content: parallel ops calls finish in any order
         }))] : []),
-      ...(explorer || (opsHelper && servers.length) ? [tool('delegate', `Hand a task to a helper model that works on it in the background while you and the user go on${explorer ? ': explore reads and greps the project' : ''}${opsHelper && servers.length ? `${explorer ? ', ' : ': '}ops works with the connected services (name the servers it needs)` : ''}. For side work that takes a while and that your next step doesn't wait on: research across the code, going through issues or a mailbox, drafting replies. Rime gives you its answer when it's done, as a new message (open helper N for all of it). Helpers don't edit code. description: a few words the user sees in the background panel.`,
+      ...(explorer || (opsHelper && servers.length) ? [tool('delegate', `Hand a task to a helper model that works on it in the background while you and the user go on${explorer ? ': explore reads and greps the project' : ''}${opsHelper && servers.length ? `${explorer ? ', ' : ': '}ops works with the connected services (name the servers it needs)` : ''}. For side work that takes a while and that your next step doesn't wait on: research across the code, going through issues or a mailbox, drafting replies. Ryosanki gives you its answer when it's done, as a new message (open helper N for all of it). Helpers don't edit code. description: a few words the user sees in the background panel.`,
         {
           helper: z.enum([...(explorer ? ['explore'] : []), ...(opsHelper && servers.length ? ['ops'] : [])] as [string, ...string[]]), task: z.string().describe('a real brief: what to find or do, and what to report back'), description: z.string(),
           ...(servers.length ? { servers: z.array(z.enum(servers.map(s => s.name) as [string, ...string[]])).optional().describe('for ops: the servers it needs') } : {}),
@@ -860,16 +860,16 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         systemPrompt: [main.system, explorer && EXPLORE_HINT, servers.length && OPS_HINT].filter(Boolean).join('\n'),
         cwd,
         tools: [], // no built-in tools
-        mcpServers: { rime: server },
-        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'delegate', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill', 'computer'].map(t => `mcp__rime__${t}`),
+        mcpServers: { ryosanki: server },
+        allowedTools: ['read', 'grep', 'write', 'edit', 'bash', 'job', 'delegate', 'ask', 'recall', 'open', 'update_state', 'update_memory', 'explore', 'ops', 'skill', 'computer'].map(t => `mcp__ryosanki__${t}`),
         strictMcpConfig: true,
         settingSources: [], // ~/.claude/settings.json can't change model, tools or hooks
         // Connectors: ~75k tokens of schemas per step otherwise. Auto memory: Claude Code's MEMORY.md for this
-        // folder would be injected (Rime has its own project memory). Cache: 5-minute writes ($5/MTok) instead of the
-        // subscription default of 1 hour ($8): Rime rebuilds its message every turn, so only the ~2.2k fixed part
+        // folder would be injected (Ryosanki has its own project memory). Cache: 5-minute writes ($5/MTok) instead of the
+        // subscription default of 1 hour ($8): Ryosanki rebuilds its message every turn, so only the ~2.2k fixed part
         // could outlive a turn; cache writes were 52% of a 22-turn session's cost (DECISIONS.md, 2026-12-13).
         settings: SDK_SETTINGS,
-        persistSession: false, // Rime keeps the history; nothing goes to ~/.claude/projects
+        persistSession: false, // Ryosanki keeps the history; nothing goes to ~/.claude/projects
         includePartialMessages: true,
         abortController: abort,
         maxTurns: MAX_STEPS,
@@ -901,7 +901,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
         blocks[m.event.index] = b.type
         if (b.type === 'thinking') (thought = ''), show({ phase: 'thinking', tool: undefined, detail: undefined, thought: '' })
         else if (b.type === 'text') show({ phase: 'writing', tool: undefined, detail: undefined })
-        else if (b.type === 'tool_use') show({ phase: 'calling', tool: b.name.replace(/^mcp__rime__/, ''), detail: undefined })
+        else if (b.type === 'tool_use') show({ phase: 'calling', tool: b.name.replace(/^mcp__ryosanki__/, ''), detail: undefined })
       } else if (m.type === 'stream_event' && m.event.type === 'message_start') {
         const u = m.event.message.usage
         last = { input: u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0), output: 0 }
@@ -947,7 +947,7 @@ export async function claudeTurn(prompt: string, cwd: string, events: Events, ab
   } catch (e) {
     error = abort.signal.aborted ? 'Interrupted.' : (e as Error).message
   }
-  if (stopped) error = stopped.error // Rime's own stop: a loop is an error, a handover isn't
+  if (stopped) error = stopped.error // Ryosanki's own stop: a loop is an error, a handover isn't
   // Cut off: wait a moment for calls winding down, record the rest as interrupted, and count the tokens from what each
   // step reported (the backend's final usage never came), the helpers' calls included.
   if (pending.size) await Promise.race([Promise.allSettled([...pending]), new Promise(ok => setTimeout(ok, 3000))])

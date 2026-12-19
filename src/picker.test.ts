@@ -14,8 +14,8 @@ test('relative times and sizes read like Claude Code', () => {
 
 test('search matches every word in the title, branch or folder', () => {
   const row = (title: string, branch: string | null, project: string) => ({ id: title, title, branch, project, updated: '', turns: 1, bytes: 1, episode: 1 })
-  const rows = [row('DECISIONS.md status build', 'main', '/p/rime'), row('Teams chat', 'bg', '/w/assistant')]
-  assert.deepEqual(matches(rows, 'status RIME').map(r => r.id), ['DECISIONS.md status build'])
+  const rows = [row('DECISIONS.md status build', 'main', '/p/ryosanki'), row('Teams chat', 'bg', '/w/assistant')]
+  assert.deepEqual(matches(rows, 'status RYOSANKI').map(r => r.id), ['DECISIONS.md status build'])
   assert.deepEqual(matches(rows, 'bg').map(r => r.id), ['Teams chat'])
   assert.equal(matches(rows, '  ').length, 2)
 })
@@ -23,15 +23,15 @@ test('search matches every word in the title, branch or folder', () => {
 test('session details line up in columns; sizes right-aligned; a missing branch keeps the columns', () => {
   const lines = columns(
     [
-      ['15 minutes ago', 'main', '3.4KB', '/p/rime'],
-      ['5 hours ago', '', '197B', '/p/rime'],
+      ['15 minutes ago', 'main', '3.4KB', '/p/ryosanki'],
+      ['5 hours ago', '', '197B', '/p/ryosanki'],
       ['now', 'feature', '12.8MB', '/w/assistant'],
     ],
     2,
   )
   assert.deepEqual(lines, [
-    '15 minutes ago · main    ·  3.4KB · /p/rime',
-    '5 hours ago              ·   197B · /p/rime',
+    '15 minutes ago · main    ·  3.4KB · /p/ryosanki',
+    '5 hours ago              ·   197B · /p/ryosanki',
     'now            · feature · 12.8MB · /w/assistant',
   ])
   assert.deepEqual(columns([['now', '', '1KB', '']], 2), ['now · 1KB']) // empty columns left out

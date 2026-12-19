@@ -1,16 +1,17 @@
-// Reading and driving macOS apps (their accessibility tree, clicks, keys, window screenshots), Rime's own: mac.swift
-// is built on first use with swiftc into ~/.rime/bin/rime-mac, and again whenever its SHA-256 (kept next to the
+// Reading and driving macOS apps (their accessibility tree, clicks, keys, window screenshots), Ryosanki's own: mac.swift
+// is built on first use with swiftc into ~/.ryosanki/bin/ryosanki-mac, and again whenever its SHA-256 (kept next to the
 // binary) changes. Every command prints JSON; one that fails prints {"error"} and exits 1, which throws here.
 // Nothing here asks macOS for a permission: check() reads whether Accessibility and Screen Recording are granted.
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { HOME } from './home.ts'
 
 export const SOURCE = fileURLToPath(new URL('./mac.swift', import.meta.url))
-export const BIN = join(homedir(), '.rime', 'bin', 'rime-mac')
+export const BIN = join(HOME, 'bin', 'ryosanki-mac')
 
 export type Element = { id: string; role: string; title?: string; desc?: string; value?: string; ident?: string; enabled?: false; frame?: [number, number, number, number] }
 export type Window = { id: number; title: string; frame: [number, number, number, number] | [] }
@@ -40,7 +41,7 @@ export async function build(source = SOURCE, bin = BIN) {
   const tools = await exec('xcode-select', ['-p'], 10_000).catch(() => ({ code: 1 }))
   if (tools.code) throw new Error('building the Mac helper needs swiftc: install the Xcode command line tools (xcode-select --install)')
   mkdirSync(dirname(bin), { recursive: true })
-  const part = `${bin}.${process.pid}.part` // two Rimes building at once don't collide
+  const part = `${bin}.${process.pid}.part` // two Ryosanki instances building at once don't collide
   try {
     const r = await exec('swiftc', ['-O', '-o', part, source], 300_000)
     if (r.code) throw new Error(`building the Mac helper failed:\n${(r.stderr || r.stdout).trim().slice(-2000)}`)
@@ -97,7 +98,7 @@ export const key = (app: string, combo: string): Promise<{ key: string }> => mac
 export const menubar = (app: string, path: string): Promise<{ picked: string }> => mac(argv.menubar(app, path))
 export const clickStatus = (app: string): Promise<{ clicked: string }> => mac(argv.clickStatus(app))
 // The PNG's path (long side at most 1568 px).
-export const screenshot = async (app: string, out = join(tmpdir(), `rime-mac-${Date.now()}.png`), window?: string): Promise<string> =>
+export const screenshot = async (app: string, out = join(tmpdir(), `ryosanki-mac-${Date.now()}.png`), window?: string): Promise<string> =>
   (await mac(argv.screenshot(app, out, window))).path
 
 // The main model's computer tool (2026-12-17, the user picked S-A R-A A-A from docs/computer-drafts.ts): one action a

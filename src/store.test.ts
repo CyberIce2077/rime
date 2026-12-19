@@ -2,6 +2,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { Turn } from './context.ts'
 import { GATE, hitLine, openStore } from './store.ts'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { moveOld } from './home.ts'
 
 const turn = (user: string, output = ''): Turn => ({ user, reply: `re: ${user}`, tools: output ? [{ name: 'bash', input: 'npm test', output }] : [] })
 
@@ -122,7 +126,7 @@ test('sessions list newest first with size and branch; rename keeps the new name
 test('a database from before 0.0.5 opens and gets the new session columns, episodes numbered once', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdtempSync } = await import('node:fs')
-  const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/rime-`)}/old.db`
+  const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/ryosanki-`)}/old.db`
   const old = new DatabaseSync(file)
   old.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, project TEXT NOT NULL, started_at TEXT NOT NULL)')
   old.exec("INSERT INTO sessions VALUES ('x', '/p', '2026-12-10'), ('y', '/p', '2026-12-09'), ('z', '/q', '2026-12-11')")
@@ -141,12 +145,12 @@ test('a database from before 0.0.5 opens and gets the new session columns, episo
 test('episodes are stored per folder; a gap is never filled', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdtempSync } = await import('node:fs')
-  const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/rime-`)}/ep.db`
+  const file = `${mkdtempSync(`${(await import('node:os')).tmpdir()}/ryosanki-`)}/ep.db`
   const store = openStore(file)
   store.saveTurn('a', '/p', turn('one'))
   store.saveTurn('b', '/p', turn('two'))
   store.saveTurn('c', '/other', turn('three'))
-  const other = new DatabaseSync(file) // the oldest session of /p goes away (Rime has no delete yet)
+  const other = new DatabaseSync(file) // the oldest session of /p goes away (Ryosanki has no delete yet)
   other.exec("DELETE FROM search; DELETE FROM tool_calls; DELETE FROM turns WHERE session_id = 'a'; DELETE FROM sessions WHERE id = 'a'")
   other.close()
   store.saveTurn('d', '/p', turn('four'))
@@ -242,4 +246,17 @@ test('chat: a session saved from its first command, listed by that line, replaye
   const t: Turn = { user: 'hello', tools: [], reply: 'hi' }
   store.saveTurn('s2', '/p', t)
   assert.deepEqual(store.sessions('/p').map(r => [r.id, r.episode]), [['s2', 2], ['s1', 1]]) // a turn's session after it; episodes kept
+})
+
+test('the first start after the rename moves ~/.rime to ~/.ryosanki once: database renamed, saved paths pointed at it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ryosanki-home-'))
+  const [old, home] = [join(root, '.rime'), join(root, '.ryosanki')]
+  mkdirSync(join(old, 'jobs'), { recursive: true })
+  for (const f of ['rime.db', 'rime.db-wal', 'rime.db-shm']) writeFileSync(join(old, f), f)
+  writeFileSync(join(old, 'mcp.json'), JSON.stringify({ args: ['--output-dir', `${old}/playwright`] }))
+  assert.equal(moveOld(old, home), true)
+  assert.ok(!existsSync(old))
+  assert.deepEqual(['ryosanki.db', 'ryosanki.db-wal', 'ryosanki.db-shm'].map(f => readFileSync(join(home, f), 'utf8')), ['rime.db', 'rime.db-wal', 'rime.db-shm'])
+  assert.equal(JSON.parse(readFileSync(join(home, 'mcp.json'), 'utf8')).args[1], `${home}/playwright`)
+  assert.equal(moveOld(old, home), false) // once: nothing left to move
 })

@@ -1,5 +1,5 @@
-// The `rime --resume` session picker, like Claude Code's (layout and keys recorded from
-// `claude --resume`, 2026-12-11; colours from Rime's main window): type to search, ↑/↓ to pick, Space to preview, Ctrl+R to rename,
+// The `ryosanki --resume` session picker, like Claude Code's (layout and keys recorded from
+// `claude --resume`, 2026-12-11; colours from Ryosanki's main window): type to search, ↑/↓ to pick, Space to preview, Ctrl+R to rename,
 // Ctrl+A for all projects, Ctrl+B for the current branch only, Enter to resume, Esc to close.
 import { basename } from 'node:path'
 import { emitKeypressEvents } from 'node:readline'
@@ -24,7 +24,7 @@ export type PickerOptions = {
   branch?: string // current git branch; no Ctrl+B outside a repo
   list: (project?: string) => SessionRow[] // undefined = every project
   rename: (id: string, name: string) => void
-  preview: (r: SessionRow) => string // the conversation as Rime shows it
+  preview: (r: SessionRow) => string // the conversation as Ryosanki shows it
 }
 
 // The main window's palette (ui.ts): orange for the selected session, EVA-02 red for the box you type in,

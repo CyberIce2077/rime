@@ -24,8 +24,8 @@ test('parse: JSON out, the helper\'s error thrown as is, a crash with its output
 })
 
 test('stale: builds when the binary or its hash is missing or the source changed', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-mac-'))
-  const [src, bin] = [join(dir, 'mac.swift'), join(dir, 'rime-mac')]
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-mac-'))
+  const [src, bin] = [join(dir, 'mac.swift'), join(dir, 'ryosanki-mac')]
   writeFileSync(src, 'print("a")')
   const hash = stale(src, bin)
   assert.match(hash!, /^[0-9a-f]{64}$/)
@@ -38,8 +38,8 @@ test('stale: builds when the binary or its hash is missing or the source changed
 })
 
 test('build compiles once, then only when the source changes', { skip: process.platform !== 'darwin' }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-mac-'))
-  const [src, bin] = [join(dir, 'mac.swift'), join(dir, 'rime-mac')]
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-mac-'))
+  const [src, bin] = [join(dir, 'mac.swift'), join(dir, 'ryosanki-mac')]
   copyFileSync(SOURCE, src)
   await build(src, bin)
   assert.equal(stale(src, bin), undefined)
@@ -49,8 +49,8 @@ test('build compiles once, then only when the source changes', { skip: process.p
   assert.equal(statSync(bin).mtimeMs, t) // not rebuilt
 })
 
-// The real thing, against Calculator only: RIME_MAC_GUI=1 npm test
-test('Calculator: press, read, type, menu, screenshot', { skip: !process.env.RIME_MAC_GUI }, async () => {
+// The real thing, against Calculator only: RYOSANKI_MAC_GUI=1 npm test
+test('Calculator: press, read, type, menu, screenshot', { skip: !process.env.RYOSANKI_MAC_GUI }, async () => {
   const perms = await check()
   assert.ok(perms.accessibility, 'Accessibility isn\'t granted')
   execFileSync('open', ['-a', 'Calculator'])

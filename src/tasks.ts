@@ -1,7 +1,7 @@
 // Background helper tasks (provider-neutral; 2026-12-15, picked S-A P-B D-A C-A from docs/helpers-drafts.ts): the main
 // model hands a whole task to a helper model (explore or ops) that works on its own while the user keeps talking, like
-// Claude Code's background agents. Its steps show in the panel (D-A) like the main model's; when it ends, Rime gives
-// the main model its answer (main.ts). A task lives inside Rime: it stops when Rime exits.
+// Claude Code's background agents. Its steps show in the panel (D-A) like the main model's; when it ends, Ryosanki gives
+// the main model its answer (main.ts). A task lives inside Ryosanki: it stops when Ryosanki exits.
 export const MAX_RUNNING = 3 // at once; the rest wait as QUEUED (the default proposed with the drafts)
 
 export type TaskStep = { kanji: string; text: string; ms: number }
@@ -58,7 +58,7 @@ export function startTask(o: { who: string; title: string; brief: string; model:
   tasks.set(t.id, t)
   if (running() < MAX_RUNNING) begin(t)
   event(t, 'started') // after begin, so a line can tell a queued one from one that runs
-  return `started helper ${t.id} in the background${t.started ? '' : ` (queued: ${MAX_RUNNING} already running)`}. Rime gives you its answer when it's done; the user sees it in the background panel.`
+  return `started helper ${t.id} in the background${t.started ? '' : ` (queued: ${MAX_RUNNING} already running)`}. Ryosanki gives you its answer when it's done; the user sees it in the background panel.`
 }
 
 // X in the panel: a queued one just goes; a running one is stopped (its runner sees the signal and ends).

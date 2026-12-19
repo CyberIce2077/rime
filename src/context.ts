@@ -29,7 +29,7 @@ export type Decision = { ok: boolean; always?: boolean; why?: string }
 // The backend's usage; missing for turns from before real counts, which are estimated.
 // steps: what the turn's steps showed (kanji, row text, time, failed, a thinking step's full summary), kept so
 // a resumed session shows the same rows; never sent to the model.
-// pre: done by Rime before the main model starts (the history search), numbered 第零段.
+// pre: done by Ryosanki before the main model starts (the history search), numbered 第零段.
 // said: a message the user sent while the main model worked, delivered to the main model at this point of the turn (text: as typed).
 export type Step = { kanji: string; text: string; ms: number; failed?: boolean; thought?: string; pre?: boolean; said?: string }
 // The messages a turn got while it ran, as lines for the main model and search.

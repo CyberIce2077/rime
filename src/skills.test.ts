@@ -24,7 +24,7 @@ test('matches: wildcards and name(argument) patterns', () => {
 })
 
 test('forAgent: role first, project replaces built-in by name, denied beats allowed, on-demand listed', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rime-skills-'))
+  const root = mkdtempSync(join(tmpdir(), 'ryosanki-skills-'))
   const [builtIn, project] = [join(root, 'b'), join(root, 'p')]
   skill(builtIn, 'ops', '---\nname: ops\nagents: ops\nalways: true\n---\nYou are a junior.')
   skill(builtIn, 'main', '---\nname: main\nalways: true\n---\nYou are the main model.')
@@ -33,7 +33,7 @@ test('forAgent: role first, project replaces built-in by name, denied beats allo
   skill(project, 'main', '---\nname: main\nalways: true\n---\nYou are my main model.')
   const skills = loadSkills('', [], [builtIn, project])
   const ops = forAgent(skills, 'ops')
-  assert.equal(ops.system, 'You are a junior.\n\nDrafts only.\n\nRime blocks these tools for you, whatever you try: outlook_send_mail. Don\'t plan around them or look for another way; say it\'s not allowed.\n\nSkills (load one with the skill tool when it fits the task):\n- teams: Teams lookups')
+  assert.equal(ops.system, 'You are a junior.\n\nDrafts only.\n\nRyosanki blocks these tools for you, whatever you try: outlook_send_mail. Don\'t plan around them or look for another way; say it\'s not allowed.\n\nSkills (load one with the skill tool when it fits the task):\n- teams: Teams lookups')
   assert.deepEqual(ops.onDemand, { teams: 'List chats first.' })
   assert.ok(ops.allowed('outlook_create_draft'))
   assert.ok(!ops.allowed('outlook_send_mail') && ops.denied('outlook_send_mail'))
@@ -42,7 +42,7 @@ test('forAgent: role first, project replaces built-in by name, denied beats allo
 })
 
 test('bash rules: allow never covers chained commands, deny checks every part', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rime-skills-'))
+  const root = mkdtempSync(join(tmpdir(), 'ryosanki-skills-'))
   skill(root, 'sh', '---\nname: sh\nalways: true\nallowed-tools: bash(echo *), Bash(git status:*)\ndenied-tools: bash(rm *)\n---\nx')
   const r = forAgent(loadSkills('', [], [root]), 'main')
   assert.ok(r.allowed('bash', 'echo hi') && r.allowed('bash', 'git status -s'))
@@ -51,7 +51,7 @@ test('bash rules: allow never covers chained commands, deny checks every part', 
   for (const c of ['rm x', ' rm x', '/bin/rm x', 'command rm x', 'ls; rm x', 'echo $(rm x)'])
     assert.ok(r.denied('bash', c), c)
   assert.ok(!r.denied('bash', 'ls dir/'))
-  assert.match(r.system, /Rime blocks these tools for you, whatever you try: bash\(rm \*\)/)
+  assert.match(r.system, /Ryosanki blocks these tools for you, whatever you try: bash\(rm \*\)/)
 })
 
 test('parseSkill: YAML block lists, folded text, agent names in any case', () => {
@@ -60,7 +60,7 @@ test('parseSkill: YAML block lists, folded text, agent names in any case', () =>
 })
 
 test('loadSkills leaves out skills turned off, never the locked job descriptions', () => {
-  const root = mkdtempSync(join(tmpdir(), 'rime-skills-'))
+  const root = mkdtempSync(join(tmpdir(), 'ryosanki-skills-'))
   skill(root, 'ops', '---\nname: ops\nagents: ops\nalways: true\n---\nJunior.')
   skill(root, 'release', '---\nname: release\ndescription: r\n---\nSteps.')
   assert.deepEqual(loadSkills('', ['release', 'ops'], [root]).map(s => s.name), ['ops'])

@@ -59,9 +59,9 @@ export function openStore(file: string) {
     -- A turn without pieces is still to be embedded, so backfill resumes where it stopped.
     CREATE TABLE IF NOT EXISTS pieces (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id), model TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS pieces_turn ON pieces(turn_id);
-    -- Rime's own settings, for every project (the model picked with /model).
+    -- Ryosanki's own settings, for every project (the model picked with /model).
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    -- Everything the conversation showed, as written (2026-12-15, the user: "everything in the rime chat should go in
+    -- Everything the conversation showed, as written (2026-12-15, the user: "everything in the ryosanki chat should go in
     -- the db"): commands and their output, approvals, answers, notices, replies. Resuming replays it; turns stay the
     -- model's context. md: the text is the model's markdown (styled when shown).
     CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, at TEXT NOT NULL, md INTEGER NOT NULL, text TEXT NOT NULL);
@@ -253,7 +253,7 @@ export function openStore(file: string) {
   // How many turns are still to embed (shown under the input while indexing).
   const unembeddedCount = () => (db.prepare('SELECT count(*) AS c FROM turns t WHERE NOT EXISTS (SELECT 1 FROM pieces WHERE turn_id = t.id)').get() as { c: number }).c
 
-  // One vector per text of unembedded(); skipped if another Rime process got there first.
+  // One vector per text of unembedded(); skipped if another Ryosanki process got there first.
   function saveVectors(turnId: number, vecs: Int8Array[], model: string) {
     db.exec('BEGIN IMMEDIATE')
     try {

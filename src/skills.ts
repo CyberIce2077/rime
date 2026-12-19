@@ -1,18 +1,18 @@
-// Rime skills: each agent's job description and rules, as SKILL.md files (Claude Code's format plus Rime's fields).
+// Ryosanki skills: each agent's job description and rules, as SKILL.md files (Claude Code's format plus Ryosanki's fields).
 // Built-in ones ship in skills/ (the main model's, the ops helper's and the explorer's prompts); the user's in
-// ~/.rime/skills/<name>/SKILL.md and <project>/.rime/skills/<name>/SKILL.md replace a built-in of the same name, the
+// ~/.ryosanki/skills/<name>/SKILL.md and <project>/.ryosanki/skills/<name>/SKILL.md replace a built-in of the same name, the
 // project's winning. Frontmatter:
 //   name, description
 //   agents: main, ops, explore     (who reads it; default main; 'senior', the old name, still means main)
 //   always: true                   (its text is in every call of those agents; false: listed by description, loaded
 //                                   with the skill tool when it fits)
-//   denied-tools: a, b_*           (Rime blocks these tools, whatever the model wants)
-//   allowed-tools: c, bash(git *)  (Rime runs these without the 提訴 approval)
+//   denied-tools: a, b_*           (Ryosanki blocks these tools, whatever the model wants)
+//   allowed-tools: c, bash(git *)  (Ryosanki runs these without the 提訴 approval)
 // Provider-independent: nothing here knows about Anthropic.
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { HOME, PROJECT_DIR } from './home.ts'
 
 export type Agent = 'main' | 'ops' | 'explore'
 export type Skill = { name: string; description: string; agents: Agent[]; always: boolean; denied: string[]; allowed: string[]; body: string; path: string }
@@ -55,12 +55,12 @@ const readDir = (dir: string) =>
 
 // The agents' job descriptions: always on (/skills shows them locked); a skill of the user's with the name replaces one.
 export const LOCKED = ['main', 'ops', 'explore']
-const USER = join(homedir(), '.rime', 'skills')
+const USER = join(HOME, 'skills')
 export const sourceOf = (s: Skill) => (s.path.startsWith(BUILT_IN) ? 'BUILT-IN' : s.path.startsWith(USER) ? 'USER' : 'PROJECT')
 
 // Read on every call (a few small files), so an edited skill counts from the next message. off: names turned off in
 // /skills (the locked ones stay on).
-export function loadSkills(cwd: string, off: string[] = [], dirs = [BUILT_IN, USER, join(cwd, '.rime', 'skills')]) {
+export function loadSkills(cwd: string, off: string[] = [], dirs = [BUILT_IN, USER, join(cwd, PROJECT_DIR, 'skills')]) {
   const byName = new Map<string, Skill>()
   for (const dir of dirs) for (const s of readDir(dir)) byName.set(s.name, s)
   return [...byName.values()].filter(s => LOCKED.includes(s.name) || !off.includes(s.name))
@@ -93,7 +93,7 @@ export function forAgent(skills: Skill[], agent: Agent) {
   const allowed = mine.flatMap(s => s.allowed)
   const isDenied = (tool: string, arg?: string) => (arg ? [arg, ...parts(arg)] : ['']).some(a => matches(denied, tool, a))
   // Told up front, so the agent plans around them (otherwise a helper asked the user to confirm a blocked delete).
-  const blocked = denied.length ? `Rime blocks these tools for you, whatever you try: ${denied.join(', ')}. Don't plan around them or look for another way; say it's not allowed.` : ''
+  const blocked = denied.length ? `Ryosanki blocks these tools for you, whatever you try: ${denied.join(', ')}. Don't plan around them or look for another way; say it's not allowed.` : ''
   return {
     system: [...always.map(s => s.body), blocked, listing].filter(Boolean).join('\n\n'),
     onDemand: Object.fromEntries(onDemand.map(s => [s.name, s.body])) as Record<string, string>,
@@ -113,9 +113,9 @@ export function bashPattern(command: string) {
   return `bash(${FAMILIES.has(first) && second && !second.startsWith('-') ? `${first} ${second}` : first}*)`
 }
 
-// The project's 常時 approvals as a skill (rows in rime.db, not a file), so they show in /skills and can be turned off
+// The project's 常時 approvals as a skill (rows in ryosanki.db, not a file), so they show in /skills and can be turned off
 // there like any skill.
 export const APPROVED = 'approved'
 export const approvedSkill = (patterns: string[]): Skill => ({
-  name: APPROVED, description: 'What you allowed with 常時 always approve in this project', agents: ['main', 'ops'], always: true, denied: [], allowed: patterns, body: '', path: 'rime.db',
+  name: APPROVED, description: 'What you allowed with 常時 always approve in this project', agents: ['main', 'ops'], always: true, denied: [], allowed: patterns, body: '', path: 'ryosanki.db',
 })

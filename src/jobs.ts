@@ -2,14 +2,15 @@
 // time-out or Esc stops everything it started: before (2026-12-15), only `bash` was killed and a `kamal deploy | tail`
 // kept running in the background while the model, told only "Command failed", started two more deploys.
 // Background jobs (watchers, deploys, converters, 2026-12-15, asked: "like Claude, 30+ minutes"): started and left
-// running across turns; the model reads their new output or stops them with the job tool, and Rime says when one ends.
-// A job writes to a file in ~/.rime/jobs/ (not a pipe to Rime), so it can outlive Rime: at exit the user may leave jobs
-// running (E-A, 2026-12-15), and the next Rime in that folder attaches to them again.
+// running across turns; the model reads their new output or stops them with the job tool, and Ryosanki says when one ends.
+// A job writes to a file in ~/.ryosanki/jobs/ (not a pipe to Ryosanki), so it can outlive Ryosanki: at exit the user may leave jobs
+// running (E-A, 2026-12-15), and the next Ryosanki in that folder attaches to them again.
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { constants, homedir } from 'node:os'
+import { constants } from 'node:os'
 import { join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
+import { HOME } from './home.ts'
 
 export const BASH_TIMEOUT = 120_000 // a command's default time
 export const BASH_MAX = 600_000 // the longest a command may ask for; longer runs go in the background
@@ -26,7 +27,7 @@ function killGroup(pid: number) {
 const ending = (code: number | null, sig: NodeJS.Signals | null) => (code ? `\n[exited (exit ${code})]` : sig ? `\n[exited (signal ${sig})]` : '')
 
 // A command that sends keys to whatever app is in front (2026-12-17: the model's `osascript … key code 53` landed in
-// Rime's terminal as an Esc and stopped its own turn). While one runs, Esc doesn't stop the turn (main.ts).
+// Ryosanki's terminal as an Esc and stopped its own turn). While one runs, Esc doesn't stop the turn (main.ts).
 export const KEYS_TO_FRONT = /System Events[\s\S]*\b(key code|keystroke)\b|\b(cliclick|xdotool)\b/
 let keying = 0 // such commands running
 export const sendingKeys = () => keying > 0
@@ -57,8 +58,8 @@ export const run = (command: string, cwd: string, signal: AbortSignal, ms = BASH
     c.on('close', (code, sig) => finish(why ? `\n[${why}]` : ending(code, sig)))
   })
 
-// Where jobs write (tests point it at a temporary folder: never the user's ~/.rime).
-let dir = join(homedir(), '.rime', 'jobs')
+// Where jobs write (tests point it at a temporary folder: never the user's ~/.ryosanki).
+let dir = join(HOME, 'jobs')
 export const setJobsDir = (d: string) => void (dir = d)
 const LEFT = () => join(dir, 'left.json') // jobs left running at exit, by folder
 type Left = { project: string; pid: number; command: string; what?: string; started: number; log: string }
@@ -66,7 +67,7 @@ type Left = { project: string; pid: number; command: string; what?: string; star
 // what: the model's few words for the user (the panel's title); lines: every line it printed (out keeps only the last
 // JOB_KEEP, read from the log as it grows); by: who stopped it (the user, the model); left: kept running at exit.
 type Job = { id: number; pid: number; command: string; what?: string; started: number; log: string; size: number; out: string; lines: number; read: number; ended?: { at: number; how: string; code?: number | null }; told?: boolean; by?: 'user' | 'model'; left?: boolean; poll?: NodeJS.Timeout }
-// A change to a job, for the chat (main.ts): started by the main model, ended or failed by itself (away: while Rime was
+// A change to a job, for the chat (main.ts): started by the main model, ended or failed by itself (away: while Ryosanki was
 // closed), stopped (by the user or the main model), attached (left running last time and found again).
 export type JobEvent = { kind: 'started' | 'ended' | 'failed' | 'stopped' | 'attached'; id: number; title: string; command: string; ms: number; exit: string; by?: 'user' | 'model'; away?: boolean }
 const jobs = new Map<number, Job>()
@@ -80,9 +81,9 @@ const exitOf = (j: Job) => (j.ended?.code != null ? String(j.ended.code) : '—'
 const event = (j: Job, kind: JobEvent['kind'], more: Partial<JobEvent> = {}) =>
   changed({ kind, id: j.id, title: title(j), command: j.command, ms: (j.ended?.at ?? Date.now()) - j.started, exit: exitOf(j), ...(j.by && { by: j.by }), ...more })
 const alive = (pid: number) => { try { return process.kill(pid, 0) } catch { return false } }
-// The exit code the shell wrote on its way out (a job Rime didn't start, or one that ended while Rime was closed).
+// The exit code the shell wrote on its way out (a job Ryosanki didn't start, or one that ended while Ryosanki was closed).
 const codeFile = (log: string) => log.replace(/\.log$/, '.exit')
-// When it ended: the time the shell wrote that file (Rime may notice much later).
+// When it ended: the time the shell wrote that file (Ryosanki may notice much later).
 const saved = (log: string) => {
   try { const c = readFileSync(codeFile(log), 'utf8').trim(); return { code: c ? Number(c) : null, at: statSync(codeFile(log)).mtimeMs } } catch { return { code: null, at: Date.now() } }
 }
@@ -123,15 +124,15 @@ export function startJob(command: string, cwd: string, what?: string) {
   mkdirSync(dir, { recursive: true })
   const log = join(dir, `${Date.now()}-${process.pid}-${jobs.size + 1}.log`)
   const fd = openSync(log, 'a')
-  // The shell saves its exit code next to the log, so it's known even if Rime has gone (trap EXIT also runs on exit N).
+  // The shell saves its exit code next to the log, so it's known even if Ryosanki has gone (trap EXIT also runs on exit N).
   const c = spawn('bash', ['-c', `trap 'printf %s $? > "${codeFile(log)}"' EXIT\n${command}`], { cwd, detached: true, stdio: ['ignore', fd, fd] })
   closeSync(fd)
   const j = add({ pid: c.pid ?? 0, command, ...(what?.trim() && { what: what.trim() }), started: Date.now(), log })
   c.on('error', e => ((j.ended = { at: Date.now(), how: `(could not start: ${e.message})`, code: null }), event(j, 'failed')))
   c.on('exit', code => end(j, code))
-  c.unref() // a job left running doesn't keep Rime from exiting
+  c.unref() // a job left running doesn't keep Ryosanki from exiting
   event(j, 'started')
-  return `started job ${j.id} in the background. Read its output or stop it with the job tool; Rime tells you when it ends.`
+  return `started job ${j.id} in the background. Read its output or stop it with the job tool; Ryosanki tells you when it ends.`
 }
 
 // What the job printed since the last read (stop: end it first), with its status.
@@ -177,7 +178,7 @@ export function jobsNote() {
   return list.length ? `# Background jobs (read or stop them with the job tool)\n${list.map(j => `job ${j.id} · ${status(j)} · ${j.what ? `${j.what}: ` : ''}${j.command.split('\n')[0].slice(0, 120)}`).join('\n')}` : ''
 }
 
-// 放置 at exit: the running jobs stay up after Rime, listed for the next Rime in this folder.
+// 放置 at exit: the running jobs stay up after Ryosanki, listed for the next Ryosanki in this folder.
 const readLeft = (): Left[] => { try { return JSON.parse(readFileSync(LEFT(), 'utf8')) } catch { return [] } }
 export function leaveJobs(project: string) {
   const running = [...jobs.values()].filter(j => !j.ended)
@@ -186,8 +187,8 @@ export function leaveJobs(project: string) {
   writeFileSync(LEFT(), JSON.stringify([...readLeft(), ...running.map(j => ({ project, pid: j.pid, command: j.command, what: j.what, started: j.started, log: j.log }))]))
   return running.length
 }
-// Files of Rimes that are gone and weren't left running (a dying job's shell writes its exit code after Rime cleaned
-// up): a log is named <time>-<Rime's pid>-<n>, so another Rime still open keeps its own.
+// Files of Ryosanki instances that are gone and weren't left running (a dying job's shell writes its exit code after Ryosanki cleaned
+// up): a log is named <time>-<Ryosanki's pid>-<n>, so another Ryosanki still open keeps its own.
 function sweep(left: Left[]) {
   const keep = new Set(left.flatMap(l => [l.log, codeFile(l.log)]))
   let names: string[] = []
@@ -214,10 +215,10 @@ export function attachJobs(project: string) {
   }
 }
 
-// Closing the terminal window (SIGHUP) or a kill (SIGTERM) would end Rime without its exit handlers, leaving every job
+// Closing the terminal window (SIGHUP) or a kill (SIGTERM) would end Ryosanki without its exit handlers, leaving every job
 // running for good (found 2026-12-15 testing the exit box): exit normally instead, so they run.
 for (const sig of ['SIGHUP', 'SIGTERM'] as const) process.on(sig, () => process.exit(128 + constants.signals[sig]))
-// Rime is exiting: jobs not left running end with it (like Claude Code's background shells), and their logs go.
+// Ryosanki is exiting: jobs not left running end with it (like Claude Code's background shells), and their logs go.
 process.on('exit', () =>
   jobs.forEach(j => {
     if (j.left) return

@@ -7,7 +7,7 @@ test('clean replaces words over 100 characters', () => {
 })
 
 // Loads the real model in a child process (~210MB while it runs).
-test('the embedder child finds the closest meaning', { skip: !hasModel() && 'no embedding model in ~/.rime/models' }, async () => {
+test('the embedder child finds the closest meaning', { skip: !hasModel() && 'no embedding model in ~/.ryosanki/models' }, async () => {
   const [login, db, query] = [
     ...(await embed(['the login page redirects to sign-in in a loop', 'we store sessions in SQLite with WAL'])),
     ...(await embed(['users get bounced back to the sign in screen'], true)),
@@ -25,7 +25,7 @@ test('download keeps the file only when the checksum matches', async () => {
   const { tmpdir } = await import('node:os')
   const server = createServer((_, res) => res.end('model bytes')).listen(0)
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/m.gguf`
-  const dir = mkdtempSync(`${tmpdir()}/rime-`)
+  const dir = mkdtempSync(`${tmpdir()}/ryosanki-`)
   try {
     await assert.rejects(download(url, 'wrong', `${dir}/m.gguf`), /checksum/)
     assert.deepEqual(readdirSync(dir), []) // no model, no leftover part file

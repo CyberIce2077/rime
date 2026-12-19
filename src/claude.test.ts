@@ -16,7 +16,7 @@ test('replace needs a unique match unless replace_all', () => {
 })
 
 test('readView numbers lines, pages with offset and lists directories', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-'))
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-'))
   writeFileSync(join(dir, 'f.txt'), 'one\ntwo\nthree')
   mkdirSync(join(dir, 'sub'))
   assert.equal(readView(join(dir, 'f.txt'), 1, 1), '     2\ttwo\n[1 more lines; read again with offset 2]')
@@ -32,7 +32,7 @@ test('several edits apply in order, all or none', () => {
 test('grep finds numbered lines in a folder, skipping node_modules and dot folders, and stays inside the project', async () => {
   const { mkdtempSync, mkdirSync, writeFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
-  const dir = mkdtempSync(`${tmpdir()}/rime-`)
+  const dir = mkdtempSync(`${tmpdir()}/ryosanki-`)
   mkdirSync(`${dir}/src`), mkdirSync(`${dir}/node_modules`), mkdirSync(`${dir}/.git`)
   writeFileSync(`${dir}/src/app.js`, 'const a = 1\nfunction loadPhoto() {}\n')
   writeFileSync(`${dir}/node_modules/x.js`, 'function loadPhoto() {}\n')
@@ -81,7 +81,7 @@ test('Esc in the 質問 box: the model is told to stop, not to decide the questi
 })
 
 test('read: an image comes back as the image, shrunk to 1568 px on macOS; other files stay text', { skip: process.platform !== 'darwin' }, () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-img-'))
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-img-'))
   const png = join(dir, 'big.png')
   execFileSync('sips', ['-s', 'format', 'png', '-z', '2000', '3000', '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericDocumentIcon.icns', '--out', png], { stdio: 'ignore' })
   const seen = readImage(png)!
@@ -93,10 +93,11 @@ test('read: an image comes back as the image, shrunk to 1568 px on macOS; other 
 })
 
 test('a wrong option or argument prints an error and opens nothing, like Claude Code', () => {
-  const rime = (...a: string[]) => { try { execFileSync('node', ['src/main.ts', ...a], { stdio: ['ignore', 'pipe', 'pipe'] }); return 'opened' } catch (e) { return String((e as { stderr: Buffer }).stderr) } }
-  assert.equal(rime('--resumme'), "error: unknown option '--resumme'\n(Did you mean --resume?)\n")
-  assert.equal(rime('--foo'), "error: unknown option '--foo'\n")
-  assert.match(rime('--resume', 'abc', 'extra'), /^error: unexpected argument 'extra'/)
+  const env = { ...process.env, HOME: mkdtempSync(join(tmpdir(), 'ryosanki-args-')) } // never the user's own folder: main.ts opens its database (2026-12-19: this test moved ~/.rime for real)
+  const ryosanki = (...a: string[]) => { try { execFileSync('node', ['src/main.ts', ...a], { stdio: ['ignore', 'pipe', 'pipe'], env }); return 'opened' } catch (e) { return String((e as { stderr: Buffer }).stderr) } }
+  assert.equal(ryosanki('--resumme'), "error: unknown option '--resumme'\n(Did you mean --resume?)\n")
+  assert.equal(ryosanki('--foo'), "error: unknown option '--foo'\n")
+  assert.match(ryosanki('--resume', 'abc', 'extra'), /^error: unexpected argument 'extra'/)
 })
 
 test('a helper out of steps hands back its last notes and points to its full output', () => {

@@ -6,8 +6,8 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { attachJobs, jobsNote, leaveJobs, listJobs, onJobChange, readJob, run, sendingKeys, setJobsDir, KEYS_TO_FRONT, startJob, stopJob, type JobEvent } from './jobs.ts'
 
-const dir = mkdtempSync(join(tmpdir(), 'rime-jobs-'))
-setJobsDir(join(dir, 'jobs')) // never the user's ~/.rime
+const dir = mkdtempSync(join(tmpdir(), 'ryosanki-jobs-'))
+setJobsDir(join(dir, 'jobs')) // never the user's ~/.ryosanki
 const events: string[] = []
 onJobChange((e: JobEvent) => events.push(`${e.id} ${e.kind}${e.by ? ` by ${e.by}` : ''}${e.away ? ' away' : ''} exit ${e.exit}`))
 const alive = (pid: number) => { try { return process.kill(pid, 0) } catch { return false } }
@@ -68,7 +68,7 @@ test('the jobs panel view: title, state, exit, the last lines; stopped by the us
   assert.deepEqual(events.slice(-2), [`${failed.id} failed exit 2`, `${running.id} stopped by user exit —`])
 })
 
-test('left running at exit: the next Rime in that folder attaches, and hears how it ended (even while away)', async () => {
+test('left running at exit: the next Ryosanki in that folder attaches, and hears how it ended (even while away)', async () => {
   events.length = 0
   startJob('sleep 0.3; exit 4', dir, 'Ends while away')
   startJob(pipeline('l.pid'), dir, 'Still running')
@@ -77,7 +77,7 @@ test('left running at exit: the next Rime in that folder attaches, and hears how
   const left = JSON.parse(readFileSync(join(dir, 'jobs', 'left.json'), 'utf8'))
   assert.deepEqual(left.map((l: { project: string; what: string }) => `${l.project} ${l.what}`), ['/projects/a Ends while away', '/projects/a Still running'])
   writeFileSync(join(dir, 'jobs', 'left.json'), JSON.stringify([...left, { ...left[0], project: '/projects/b' }]))
-  await sleep(600) // the first one ends (its shell saves exit 4); as if Rime had been closed meanwhile
+  await sleep(600) // the first one ends (its shell saves exit 4); as if Ryosanki had been closed meanwhile
   events.length = 0
   attachJobs('/projects/a')
   const back = listJobs().slice(-2)
@@ -94,16 +94,16 @@ test('closing the window (SIGHUP) still stops the jobs', async () => {
   const { spawn } = await import('node:child_process')
   const script = `import { setJobsDir, startJob } from ${JSON.stringify(new URL('./jobs.ts', import.meta.url).pathname)}
 setJobsDir(${JSON.stringify(join(dir, 'jobs-hup'))}); startJob(${JSON.stringify(pipeline('h.pid'))}, ${JSON.stringify(dir)}); setInterval(() => {}, 1000)`
-  const rime = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'ignore' })
+  const ryosanki = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'ignore' })
   await sleep(800)
   const job = Number(readFileSync(join(dir, 'h.pid'), 'utf8'))
   assert.equal(alive(job), true)
-  rime.kill('SIGHUP')
+  ryosanki.kill('SIGHUP')
   await sleep(500)
   assert.equal(alive(job), false)
 })
 
-test('at start, leftovers of Rimes that are gone are swept; left-running jobs and live Rimes keep theirs', () => {
+test('at start, leftovers of Ryosanki instances that are gone are swept; left-running jobs and live Ryosanki instances keep theirs', () => {
   const jobs = join(dir, 'jobs-sweep')
   setJobsDir(jobs)
   mkdirSync(jobs, { recursive: true })

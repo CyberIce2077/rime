@@ -36,7 +36,7 @@ test('message has memory, state, last turns and the message, not the system prom
   assert.ok(m.includes('# Task state\n(empty)'))
   assert.ok(m.includes('user: q\nassistant: a'))
   assert.ok(m.endsWith('# Message\nnext'))
-  assert.ok(!m.includes('You are Rime'))
+  assert.ok(!m.includes('You are Ryosanki'))
 })
 
 test('cap names the handle of a saved output', () => {

@@ -6,22 +6,22 @@ import { join } from 'node:path'
 import { addServer, configs, formQuestions, formResult, importClaude, needsToken, parseServerLine, parseToken, setEnv } from './mcp.ts'
 
 test('importClaude copies Claude Code servers once, private, and never again', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-mcp-'))
-  const [from, to] = [join(dir, 'claude.json'), join(dir, 'rime', 'mcp.json')]
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-mcp-'))
+  const [from, to] = [join(dir, 'claude.json'), join(dir, 'ryosanki', 'mcp.json')]
   writeFileSync(from, JSON.stringify({ mcpServers: { notes: { command: 'notes', args: ['mcp'] } }, projects: { '/a': { mcpServers: { sentry: { type: 'http', url: 'https://x' } } }, '/b': { allowedTools: [] } }, oauthAccount: { secret: 1 } }))
   assert.equal(importClaude(from, to), 2)
   assert.deepEqual(JSON.parse(readFileSync(to, 'utf8')), { mcpServers: { notes: { command: 'notes', args: ['mcp'] } }, projects: { '/a': { mcpServers: { sentry: { type: 'http', url: 'https://x' } } } } })
   assert.equal(statSync(to).mode & 0o777, 0o600)
   writeFileSync(from, JSON.stringify({ mcpServers: { other: { command: 'x' } } }))
-  assert.equal(importClaude(from, to), 0) // Rime owns its file from then on
+  assert.equal(importClaude(from, to), 0) // Ryosanki owns its file from then on
 })
 
 test('configs: user servers, then the folder entry, then the project file wins', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-mcp-'))
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-mcp-'))
   const user = join(dir, 'mcp.json')
-  const project = join(dir, 'p', '.rime', 'mcp.json')
+  const project = join(dir, 'p', '.ryosanki', 'mcp.json')
   writeFileSync(user, JSON.stringify({ mcpServers: { a: { command: 'a' }, b: { command: 'b1' } }, projects: { '/p': { mcpServers: { b: { command: 'b2' } } } } }))
-  mkdirSync(join(dir, 'p', '.rime'), { recursive: true })
+  mkdirSync(join(dir, 'p', '.ryosanki'), { recursive: true })
   writeFileSync(project, JSON.stringify({ mcpServers: { c: { command: 'c' } } }))
   const got = Object.fromEntries([...configs('/p', user, project)].map(([n, v]) => [n, `${v.source}:${v.config.command}`]))
   assert.deepEqual(got, { a: 'USER:a', b: 'PROJECT:b2', c: 'PROJECT:c' })
@@ -40,7 +40,7 @@ test('needsToken and setEnv: the extension server without a token; saved in the 
   const ext = { command: 'npx', args: ['-y', '@playwright/mcp@0.0.86', '--extension'] }
   assert.ok(needsToken(ext))
   assert.ok(!needsToken({ ...ext, env: { PLAYWRIGHT_MCP_EXTENSION_TOKEN: 'x' } }) && !needsToken({ command: 'npx', args: ['@playwright/mcp'] }))
-  const dir = mkdtempSync(join(tmpdir(), 'rime-mcp-'))
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-mcp-'))
   const user = join(dir, 'mcp.json')
   writeFileSync(user, JSON.stringify({ mcpServers: { browser: ext, other: { command: 'o' } }, projects: { '/p': { mcpServers: { browser: { command: 'p' } } } } }))
   setEnv('browser', '/elsewhere', 'PLAYWRIGHT_MCP_EXTENSION_TOKEN', 't1', user, join(dir, 'none.json'))
@@ -99,7 +99,7 @@ test('parseServerLine: a command, a URL, a claude mcp add line or JSON, with a n
 })
 
 test('addServer: for all projects or this folder, private, never over an existing name', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rime-mcp-'))
+  const dir = mkdtempSync(join(tmpdir(), 'ryosanki-mcp-'))
   const user = join(dir, 'mcp.json')
   addServer('notes', { command: 'notes' }, 'all', '/p', user)
   addServer('docs', { type: 'http', url: 'https://x' }, 'project', '/p', user)
